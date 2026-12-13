@@ -29,6 +29,24 @@ physical device), and the far end was a second Agent-Mesh browser
 client, not the Mesh-Voice agent runtime (separate repo; interface
 needs go through Bino).
 
+## Cross-repo live proof vs mesh-voice (2026-12-13)
+
+Same shipped browser client against the running mesh-voice Layer-2
+service (`f171f528...`, primal + nos.lol): discovered it in Nearby
+peers, Add stored exactly that pubkey, audio call connected, chat
+sent before and after the camera toggle, and voice-to-video
+escalation was answered in-call — outbound video `framesSent` rose
+44 to 84 (observed via `RTCPeerConnection.getStats`), call duration
+advanced, headers/identity unchanged. Hangup ended cleanly (status
+"Call Ended", remote audio track `ended`, no page errors). One
+harmless warning: mesh-voice sends a duplicate initial answer,
+which the client rejects in stable state and logs.
+
+Caveats: fake Chrome camera/mic; aiortc-side answer carries
+candidates in SDP (no trickle-out); mesh-voice drains inbound video
+(no avatar track on this door) and logs chat rather than
+speech-routing it. Mesh-voice was not edited for this proof.
+
 ## Remaining blocker (physical)
 
 Real-device LAN proof with a physical Meshenger phone is
