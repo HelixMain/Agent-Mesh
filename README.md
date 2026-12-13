@@ -74,9 +74,13 @@ Settings are kept in the "Settings" modal and stored in the browser:
 
 ## Privacy and security notes
 
-- Your **private key is stored in the browser's localStorage**, and an
-  exported backup includes it. Anyone with access to this browser
-  profile or to a backup file can use your identity — treat backups
+- Your **private key is kept out of localStorage**: settings there
+  never contain it. The key lives only in per-tab session storage
+  (cleared when the tab/session ends), migrating automatically from
+  older installs where it was in localStorage. Trade-off: opening a
+  new tab or browser session starts without the key, so re-import
+  it (Settings on the login screen) or generate a new identity.
+  An explicitly exported backup includes the key — treat backups
   like passwords and only use the app on trusted devices.
 - Signalling payloads are encrypted to the callee's public key with
   NIP-44 v2 conversation keys. Relay operators still see that events

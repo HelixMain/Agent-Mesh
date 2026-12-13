@@ -51,6 +51,7 @@ class CallManager {
   private mediaListeners: Set<MediaStreamListener> = new Set();
   private relayStatusListeners: Set<RelayStatusListener> = new Set();
   private chatMessages: InCallChatMessage[] = [];
+  private dataChannel: RTCDataChannel | null = null;
   private currentRelayUrl = DEFAULT_RELAY;
 
   // ── init ───────────────────────────────────────────────────────────────
@@ -223,6 +224,16 @@ class CallManager {
     return null;
   }
 
+  /** Wire (or re-wire) the in-call chat data channel. */
+  private _wireDataChannel(dc: RTCDataChannel): void {
+    if (this.dataChannel === dc) return;
+    this.dataChannel = dc;
+    dc.onmessage = (e) => {
+      const text = typeof e.data === 'string' ? e.data : '';
+      if (text.trim()) this._addPeerChat(text);
+    };
+  }
+
   private async _buildPeerConnection(): Promise<RTCPeerConnection> {
     const iceServers: RTCIceServer[] = [...STUN_SERVERS];
 
@@ -234,6 +245,13 @@ class CallManager {
 
     const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
+
+    // In-call chat travels over a real SCTP data channel. Only the
+    // caller creates it; the callee wires the receiving end below.
+    if (!this.isIncoming) {
+      try { this._wireDataChannel(pc.createDataChannel('chat')); } catch { /* chat is best-effort */ }
+    }
+    pc.ondatachannel = (e) => this._wireDataChannel(e.channel);
 
     pc.onicecandidate = (e) => {
       if (!e.candidate || !this.activeCallId) return;
@@ -273,10 +291,15 @@ class CallManager {
   }
 
   private _closePeerConnection(): void {
+    if (this.dataChannel) {
+      try { this.dataChannel.close(); } catch { /* already closed */ }
+      this.dataChannel = null;
+    }
     if (this.pc) {
       this.pc.onicecandidate = null;
       this.pc.ontrack = null;
       this.pc.onconnectionstatechange = null;
+      this.pc.ondatachannel = null;
       this.pc.close();
       this.pc = null;
     }
@@ -286,6 +309,21 @@ class CallManager {
 
   private _onIncomingSignal(signal: SignalPayload, senderPk: string): void {
     if (signal.type === 'offer') {
+      // Mid-call renegotiation (e.g. voice -> video upgrade): same
+      // call_id, same peer identity, already-connected peer
+      // connection. Answer it in place; do not treat it as a new call.
+      const renegPeerPk = this.isIncoming ? this.pendingCallerPk : this.currentContact?.publicKey;
+      const isRenegotiation =
+        this.currentState === 'connected' &&
+        !!this.pc &&
+        signal.call_id === this.activeCallId &&
+        !!renegPeerPk &&
+        senderPk.toLowerCase() === renegPeerPk.toLowerCase();
+      if (isRenegotiation && signal.sdp) {
+        this._handleRenegotiationOffer(signal.sdp, senderPk).catch(err =>
+          console.warn('[CallManager] renegotiation failed:', err));
+        return;
+      }
       if (this.currentState !== 'idle') return; // already in a call
       this.pendingCallerPk = senderPk;
       this.activeCallId = signal.call_id;
@@ -334,6 +372,53 @@ class CallManager {
     if (signal.type === 'hangup') {
       this._hangupReceived();
     }
+  }
+
+  /** Answer a mid-call renegotiation offer (video upgrade) in place. */
+  private async _handleRenegotiationOffer(sdp: string, senderPk: string): Promise<void> {
+    if (!this.pc || !this.activeCallId) return;
+    await this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp }));
+    // If we have no local video track yet, get one so video flows both ways.
+    if (this.localStream && this.localStream.getVideoTracks().length === 0) {
+      try {
+        const vs = await this.acquireMedia(true);
+        const track = vs.getVideoTracks()[0];
+        vs.getAudioTracks().forEach(t => t.stop());
+        if (track) {
+          this.localStream.addTrack(track);
+          this.pc.addTrack(track, this.localStream);
+        }
+      } catch { /* keep audio-only locally */ }
+    }
+    const answer = await this.pc.createAnswer();
+    await this.pc.setLocalDescription(answer);
+    this.hasVideo = true;
+    this.isCameraOff = false;
+    this.notifyMedia();
+    this.relay?.sendSignal(senderPk, { type: 'answer', call_id: this.activeCallId, sdp: answer.sdp! });
+  }
+
+  /** Voice -> video escalation within the same call (same call_id/peer). */
+  private async _upgradeToVideo(): Promise<void> {
+    if (!this.pc || !this.localStream || !this.activeCallId || this.isSimulated) return;
+    const peerPk = this.isIncoming ? this.pendingCallerPk : this.currentContact?.publicKey;
+    if (!peerPk || !this.relay) return;
+    let videoTrack = this.localStream.getVideoTracks()[0];
+    if (!videoTrack) {
+      const vs = await this.acquireMedia(true);
+      videoTrack = vs.getVideoTracks()[0];
+      vs.getAudioTracks().forEach(t => t.stop());
+      if (!videoTrack) return;
+      this.localStream.addTrack(videoTrack);
+    }
+    this.pc.addTrack(videoTrack, this.localStream);
+    const offer = await this.pc.createOffer();
+    await this.pc.setLocalDescription(offer);
+    this.hasVideo = true;
+    this.isCameraOff = false;
+    this.relay.sendSignal(peerPk, { type: 'offer', call_id: this.activeCallId, sdp: offer.sdp! });
+    this.notifyMedia();
+    this.notifyState();
   }
 
   private _hangupReceived(): void {
@@ -529,7 +614,14 @@ class CallManager {
 
   toggleCamera(): boolean {
     this.isCameraOff = !this.isCameraOff;
-    this.localStream?.getVideoTracks().forEach(t => { t.enabled = !this.isCameraOff; });
+    const tracks = this.localStream?.getVideoTracks() ?? [];
+    if (!this.isCameraOff && tracks.length === 0 && this.pc && this.currentState === 'connected' && !this.isSimulated) {
+      // Turning the camera on during an audio-only call escalates
+      // voice -> video in place: acquire a track and renegotiate.
+      this._upgradeToVideo().catch(err => console.warn('[CallManager] video upgrade failed:', err));
+      return false;
+    }
+    tracks.forEach(t => { t.enabled = !this.isCameraOff; });
     return this.isCameraOff;
   }
 
@@ -552,6 +644,9 @@ class CallManager {
       setTimeout(() => {
         if (this.currentState === 'connected') this._addPeerChat('Mesh ACK: ' + text.trim().slice(0, 40));
       }, 1200);
+    } else if (this.dataChannel?.readyState === 'open') {
+      // Real calls: actually deliver the message to the peer.
+      try { this.dataChannel.send(text.trim()); } catch { /* chat is best-effort */ }
     }
   }
 

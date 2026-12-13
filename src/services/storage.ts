@@ -5,6 +5,34 @@ import { DEFAULT_RELAY, FALLBACK_RELAYS } from './nostr';
 const CONTACTS_STORAGE_KEY = 'meshenger_contacts_v1';
 const EVENTS_STORAGE_KEY = 'meshenger_events_v1';
 const SETTINGS_STORAGE_KEY = 'meshenger_settings_v1';
+const PRIVATE_KEY_SESSION_KEY = 'meshenger_privatekey_session_v1';
+
+// Key custody (round 3): the private key is NEVER written to
+// localStorage. It lives only in sessionStorage (per-tab, cleared
+// when the tab/session ends) with an in-memory fallback if
+// sessionStorage is unavailable. Persisted settings in localStorage
+// contain every other setting but no private key. Trade-off: a new
+// tab/browser session starts without the key and the user re-imports
+// it (Settings on the login screen) or generates a new identity.
+// Legacy localStorage settings that still contain a private key are
+// migrated on load: the key is moved to session custody and the
+// localStorage copy is rewritten without it.
+let memoryPrivateKey: string | null = null;
+
+function readSessionPrivateKey(): string | null {
+  try {
+    return sessionStorage.getItem(PRIVATE_KEY_SESSION_KEY) ?? memoryPrivateKey;
+  } catch {
+    return memoryPrivateKey;
+  }
+}
+
+function writeSessionPrivateKey(key: string): void {
+  memoryPrivateKey = key;
+  try {
+    sessionStorage.setItem(PRIVATE_KEY_SESSION_KEY, key);
+  } catch { /* in-memory fallback only */ }
+}
 
 /** Previous single shipped default relay, before primal/nos.lol became default. */
 export const LEGACY_DEFAULT_RELAY = 'wss://omokoda.duckdns.org:3443';
@@ -67,8 +95,16 @@ class StorageService {
     }
     try {
       const stored = JSON.parse(raw) as AppSettings;
+      // Private key custody: merge the session-custody key (or migrate
+      // a legacy key found in localStorage) into the returned settings.
+      // The persisted localStorage copy never carries the key.
+      const legacyKey =
+        typeof stored.privateKey === 'string' && stored.privateKey.length === 64
+          ? stored.privateKey
+          : null;
+      stored.privateKey = legacyKey ?? readSessionPrivateKey() ?? '';
       // Ensure secp256k1 public key is consistent with stored private key
-      if (stored.privateKey?.length === 64) {
+      if (stored.privateKey.length === 64) {
         try { stored.publicKey = derivePublicKey(stored.privateKey); } catch {}
       }
       // Backfill fields missing from old data. Installs still carrying
@@ -78,6 +114,12 @@ class StorageService {
       if (stored.turnCredsUrl === undefined) stored.turnCredsUrl = '';
       // Privacy-respecting default: discovery is OFF unless the user previously opted in.
       if (stored.discoverable === undefined) stored.discoverable = false;
+      if (legacyKey) {
+        // Migrate: move the legacy localStorage key into session
+        // custody and rewrite localStorage settings without it.
+        writeSessionPrivateKey(legacyKey);
+        this.saveSettings(stored);
+      }
       return stored;
     } catch {
       const defaults = makeDefaultSettings();
@@ -87,7 +129,12 @@ class StorageService {
   }
 
   saveSettings(settings: AppSettings): void {
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    // Strip the private key from anything persisted to localStorage;
+    // keep it only in session custody (see note at top of file). The
+    // in-memory object passed in keeps its privateKey field.
+    const { privateKey, ...persisted } = settings;
+    if (privateKey) writeSessionPrivateKey(privateKey);
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(persisted));
   }
 
   getContacts(): Contact[] {
