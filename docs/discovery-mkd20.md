@@ -2,14 +2,15 @@
 
 Status: **implemented and live-verified** (2026-12-12), following
 Bino's decisions below. Unit tests cover validation, expiry, and
-rate limiting. A two-client live check passed on both
-`wss://relay.primal.net` and `wss://nos.lol` (temporarily configured
-for the test; shipped defaults unchanged): off is silent, on
-appears and refreshes, opt-out clears the local list and stops
-announcing, and silence expires after the TTL. The shipped default
-relay (`wss://omokoda.duckdns.org:3443`) was unreachable from the
-development host (DNS resolves, connections time out), so that
-specific relay remains unverified from here.
+rate limiting. Two-client live checks passed on both
+`wss://relay.primal.net` and `wss://nos.lol`, first with the relays
+temporarily configured, then again with the shipped defaults
+unmodified (per relay and combined): off is silent, on appears
+and refreshes, opt-out clears the local list and stops announcing,
+and silence expires after the TTL. The shipped defaults are now
+primal + nos.lol; the previous omokoda relay default timed out
+from the development host (DNS resolves, connections time out)
+and is no longer the shipped default.
 
 ## Decisions implemented
 
@@ -63,11 +64,13 @@ relay list — so discovery does **not** reuse kind 10002.
 - `npm test` — 11/11 passed.
 - `npm run build` — green.
 - Live two-client check — **PASS** on `wss://relay.primal.net` and
-  `wss://nos.lol` (2026-12-12, temporary relay configuration, two
-  throwaway identities per relay): off = silent, on = peer appears
-  within seconds and refreshes on the next 60 s announcement,
-  opt-out = local list cleared and no new announcements, silence =
-  peer removed after the ~3 min TTL. Note: with an ephemeral kind
-  there is no withdrawal event, so the other side keeps a peer
-  until it expires. The default omokoda relay timed out from the
-  dev host (ports 3443 and 443; DNS resolves) and was not used.
+  `wss://nos.lol` (2026-12-12, two throwaway identities per relay):
+  off = silent, on = peer appears within seconds and refreshes on
+  the next 60 s announcement, opt-out = local list cleared and no
+  new announcements, silence = peer removed after the ~3 min TTL.
+  Repeated with the shipped defaults unmodified, per relay and
+  combined — all PASS. Note: with an ephemeral kind there is no
+  withdrawal event, so the other side keeps a peer until it
+  expires. The previous omokoda relay default timed out from the
+  dev host (ports 3443 and 443; DNS resolves); shipped defaults
+  are now primal + nos.lol.

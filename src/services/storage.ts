@@ -1,10 +1,26 @@
 import { Contact, CallEvent, AppSettings } from '../types';
 import { generateIdentityKeyPairSync, derivePublicKey } from './crypto';
-import { DEFAULT_RELAY } from './nostr';
+import { DEFAULT_RELAY, FALLBACK_RELAYS } from './nostr';
 
 const CONTACTS_STORAGE_KEY = 'meshenger_contacts_v1';
 const EVENTS_STORAGE_KEY = 'meshenger_events_v1';
 const SETTINGS_STORAGE_KEY = 'meshenger_settings_v1';
+
+/** Previous single shipped default relay, before primal/nos.lol became default. */
+export const LEGACY_DEFAULT_RELAY = 'wss://omokoda.duckdns.org:3443';
+
+/**
+ * Relay list to use for stored settings: current shipped defaults when
+ * none are stored, current defaults when the stored list is exactly
+ * the previous single default, otherwise the user's own list untouched.
+ */
+export function resolveStoredRelays(stored: string[] | undefined): string[] {
+  if (!stored?.length) return [DEFAULT_RELAY, ...FALLBACK_RELAYS];
+  if (stored.length === 1 && stored[0] === LEGACY_DEFAULT_RELAY) {
+    return [DEFAULT_RELAY, ...FALLBACK_RELAYS];
+  }
+  return stored;
+}
 
 function makeDefaultSettings(): AppSettings {
   const { publicKey, privateKey } = generateIdentityKeyPairSync();
@@ -12,8 +28,11 @@ function makeDefaultSettings(): AppSettings {
     userName: 'My Node',
     publicKey,
     privateKey,
-    nostrRelays: [DEFAULT_RELAY],
-    turnCredsUrl: 'https://omokoda.duckdns.org/turn-creds',
+    nostrRelays: [DEFAULT_RELAY, ...FALLBACK_RELAYS],
+    // No hard-coded hosted TURN default. Configure a TURN credentials
+    // URL in Settings; the previous omokoda URL is only a documented
+    // example in the README.
+    turnCredsUrl: '',
     listenPort: 10008,
     addresses: [],
     activeAddresses: [],
@@ -52,8 +71,10 @@ class StorageService {
       if (stored.privateKey?.length === 64) {
         try { stored.publicKey = derivePublicKey(stored.privateKey); } catch {}
       }
-      // Backfill fields missing from old data
-      if (!stored.nostrRelays?.length) stored.nostrRelays = [DEFAULT_RELAY];
+      // Backfill fields missing from old data. Installs still carrying
+      // exactly the previous single shipped default are migrated to
+      // the current defaults; custom relay lists are left untouched.
+      stored.nostrRelays = resolveStoredRelays(stored.nostrRelays);
       if (stored.turnCredsUrl === undefined) stored.turnCredsUrl = '';
       // Privacy-respecting default: discovery is OFF unless the user previously opted in.
       if (stored.discoverable === undefined) stored.discoverable = false;

@@ -58,11 +58,17 @@ npm test         # Vitest unit tests (discovery validation/expiry)
 
 Settings are kept in the "Settings" modal and stored in the browser:
 
-- **Nostr relays** — signalling relays. Default:
-  `wss://omokoda.duckdns.org:3443`.
+- **Nostr relays** — signalling relays. Shipped defaults:
+  `wss://relay.primal.net` and `wss://nos.lol`. Installs still
+  carrying only the previous single omokoda default are migrated
+  to these automatically; custom relay lists are left untouched.
 - **TURN credentials URL** — public HTTPS endpoint that returns TURN
-  credentials for NAT traversal, e.g. `https://…/turn-creds`. Optional;
-  without it, calls behind strict NAT/firewalls may fail to connect media.
+  credentials for NAT traversal, e.g. `https://…/turn-creds`. No
+  hosted default is shipped (this setting starts blank); configure
+  your own endpoint in Settings. The earlier hosted example,
+  `https://omokoda.duckdns.org/turn-creds`, is only an example of
+  the URL shape, not a built-in default. Optional; without it,
+  calls behind strict NAT/firewalls may fail to connect media.
 - **Video by default, ringtone volume, vibration, theme** — call
   preferences.
 

@@ -92,8 +92,11 @@ export function decryptSignalEvent(
   return { plaintext: outer, senderPk: event.pubkey };
 }
 
-export const DEFAULT_RELAY = 'wss://omokoda.duckdns.org:3443';
-export const FALLBACK_RELAYS = ['wss://relay.damus.io', 'wss://nos.lol'];
+// Shipped default relays. Primal and nos.lol are proven live from the
+// development host (WebSocket signalling and MKD-20 discovery); the
+// previous omokoda relay timed out from there and is no longer default.
+export const DEFAULT_RELAY = 'wss://relay.primal.net';
+export const FALLBACK_RELAYS = ['wss://nos.lol'];
 
 export class NostrRelay {
   readonly ourPk: PubKeyHex;
