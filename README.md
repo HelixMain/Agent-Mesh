@@ -18,6 +18,9 @@ call signalling over Nostr relays, and WebRTC audio/video in the browser.
 - Contacts exchanged by QR code (name, public key, addresses, relays),
   camera scan or image file
 - Call history, in-call chat, ringtone/vibration settings
+- Opt-in peer discovery: when enabled in Settings, announce presence
+  to your configured relays and see other opted-in Agent-Mesh users
+  there, then add them as contacts (off by default, memory-only)
 - Import/export of a JSON backup (settings, contacts, call events)
 - Login/session screen and a relay-connection status indicator
 
@@ -48,10 +51,8 @@ npm run dev      # Vite dev server on port 3000
 npm run build    # production build into dist/
 npm run preview  # preview the production build on port 4173
 npm run lint     # typecheck smoke test: tsc --noEmit
+npm test         # Vitest unit tests (discovery validation/expiry)
 ```
-
-There is currently no automated test suite or `test` script; `npm run
-lint` is the existing quickest check.
 
 ## Configuration
 
@@ -74,11 +75,14 @@ Settings are kept in the "Settings" modal and stored in the browser:
 - Signalling payloads are encrypted to the callee's public key with
   NIP-44 v2 conversation keys. Relay operators still see that events
   exist and their timing/sizes, and media goes over WebRTC ICE.
-- **Peer discovery is not implemented yet.** There is an opt-in
-  `discoverable` settings flag (default off, for privacy) and a
-  `NearbyPeer` type, but no announcing, subscribing, or peer list.
-  See [docs/discovery-mkd20.md](docs/discovery-mkd20.md) for the scoped
-  plan and the open interface questions.
+- **Peer discovery is opt-in (off by default).** When enabled in
+  Settings, the app announces an ephemeral kind 22242 event every
+  minute to your configured relays only, sharing your display name,
+  public key, and relay list — never IP addresses. Other opted-in
+  users on the same relays appear in a nearby-peers list (memory-only,
+  nothing persisted) and disappear after about 3 minutes of silence.
+  Turning discovery off stops announcing immediately and clears the
+  list. See [docs/discovery-mkd20.md](docs/discovery-mkd20.md).
 
 ## Limitations
 
@@ -87,7 +91,8 @@ Settings are kept in the "Settings" modal and stored in the browser:
 - Needs a reachable Nostr relay for signalling while the app is open
   and logged in; there is no background push when the tab is closed.
 - Strict NAT/firewall setups may need the TURN credentials URL above.
-- No automated tests yet (see above).
+- Discovery only reaches opted-in users who share a configured
+  relay; it cannot find peers on relays you have not configured.
 
 ## Project layout
 

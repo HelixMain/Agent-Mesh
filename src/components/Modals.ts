@@ -469,6 +469,19 @@ export function showSettingsModal(settings: AppSettings, onUpdated: () => void):
       <input id="settings-video" type="checkbox" ${settings.enableVideoDefault ? 'checked' : ''} style="cursor: pointer; width: 18px; height: 18px;" />
     </div>
 
+    <div style="background: #151515; border: 1px solid #292929; border-radius: 10px; padding: 12px;">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+        <div>
+          <div style="font-size: 13px; font-weight: 600; color: #fff;">Peer Discovery (opt-in)</div>
+          <div style="font-size: 12px; color: #777;">Find other Agent-Mesh users on your relays</div>
+        </div>
+        <input id="settings-discoverable" type="checkbox" ${settings.discoverable ? 'checked' : ''} style="cursor: pointer; width: 18px; height: 18px; flex-shrink: 0;" />
+      </div>
+      <div style="font-size: 12px; color: #999; margin-top: 8px; line-height: 1.5;">
+        When this is on, every minute this device announces your display name and public key to your configured relays, so other opted-in Agent-Mesh users on the same relays can see you and add you as a contact. Anyone subscribed on those relays can see the announcement. No IP addresses are shared. Turn this off any time to stop announcing and clear the nearby list.
+      </div>
+    </div>
+
     <div>
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
         <label style="font-size: 13px; font-weight: 600; color: #ccc;">Ringtone Volume</label>
@@ -601,6 +614,7 @@ export function showSettingsModal(settings: AppSettings, onUpdated: () => void):
     settings.turnCredsUrl = (content.querySelector('#settings-turn-url') as HTMLInputElement).value.trim();
     settings.listenPort = parseInt((content.querySelector('#settings-port') as HTMLInputElement).value, 10) || 10008;
     settings.enableVideoDefault = (content.querySelector('#settings-video') as HTMLInputElement).checked;
+    settings.discoverable = (content.querySelector('#settings-discoverable') as HTMLInputElement).checked;
     settings.ringtoneVolume = parseFloat((content.querySelector('#settings-volume') as HTMLInputElement).value);
     storage.saveSettings(settings);
     onUpdated();

@@ -1,6 +1,7 @@
 import { storage } from './services/storage';
+import { DiscoveryService } from './services/discovery';
 import { callManager } from './services/callManager';
-import { Contact } from './types';
+import { Contact, NearbyPeer } from './types';
 import { createHeader } from './components/Header';
 import { createContactList } from './components/ContactList';
 import { createCallHistory } from './components/CallHistory';
@@ -75,6 +76,9 @@ function launchMain(root: HTMLElement, sessionKey: string) {
   let settings = storage.getSettings();
   let contacts = storage.getContacts();
   let events = storage.getEvents();
+  let nearbyPeers: NearbyPeer[] = [];
+  let discoveryService: DiscoveryService | null = null;
+  let nearbySectionEl: HTMLElement | null = null;
 
   // Create active call screen overlay
   const callScreen = createCallScreen();
@@ -128,6 +132,9 @@ function launchMain(root: HTMLElement, sessionKey: string) {
       }),
     onAbout: () => showAboutModal(),
     onLogout: () => {
+      discoveryService?.stop();
+      discoveryService = null;
+      nearbyPeers = [];
       callManager.logout();
       sessionStorage.removeItem(sessionKey);
       root.innerHTML = '';
@@ -236,6 +243,7 @@ function launchMain(root: HTMLElement, sessionKey: string) {
 
   function renderActiveTab() {
     tabContent.innerHTML = '';
+    nearbySectionEl = null;
     contacts = storage.getContacts();
     events = storage.getEvents();
 
@@ -262,6 +270,11 @@ function launchMain(root: HTMLElement, sessionKey: string) {
           showToast(`Pinging ${c.addresses[0] || c.name}… Ping: 18ms (Online)`);
         },
       });
+      if (settings.discoverable) {
+        nearbySectionEl = createNearbySection();
+        tabContent.appendChild(nearbySectionEl);
+        updateNearbySection();
+      }
       tabContent.appendChild(contactList);
     } else {
       const historyView = createCallHistory(events, contacts, {
@@ -276,6 +289,113 @@ function launchMain(root: HTMLElement, sessionKey: string) {
     }
   }
 
+  function formatAgo(ts: number): string {
+    const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (s < 10) return 'just now';
+    if (s < 60) return `${s}s ago`;
+    return `${Math.floor(s / 60)}m ago`;
+  }
+
+  function visibleNearbyPeers(): NearbyPeer[] {
+    const contactKeys = new Set(contacts.map((c) => c.publicKey.toLowerCase()));
+    return nearbyPeers.filter((p) => !contactKeys.has(p.publicKey.toLowerCase()));
+  }
+
+  function createNearbySection(): HTMLElement {
+    const section = document.createElement('div');
+    section.style.cssText = 'max-width: 800px; margin: 0 auto; width: 100%; padding: 16px 16px 0;';
+    const card = document.createElement('div');
+    card.style.cssText = 'background: #151515; border: 1px solid #292929; border-radius: 14px; padding: 14px 16px;';
+    const title = document.createElement('h3');
+    title.style.cssText = 'font-size: 15px; font-weight: 600; color: #fff; margin: 0;';
+    title.textContent = 'Nearby peers';
+    const sub = document.createElement('p');
+    sub.style.cssText = 'font-size: 12px; color: #888; margin: 4px 0 0;';
+    sub.textContent = 'Opted-in Agent-Mesh users seen on your configured relays. Discovery is on — turn it off in Settings to stop announcing.';
+    const rows = document.createElement('div');
+    rows.className = 'nearby-rows';
+    card.append(title, sub, rows);
+    section.appendChild(card);
+    return section;
+  }
+
+  function updateNearbySection(): void {
+    if (!nearbySectionEl) return;
+    const rows = nearbySectionEl.querySelector('.nearby-rows');
+    if (!rows) return;
+    rows.innerHTML = '';
+    const visible = visibleNearbyPeers();
+    if (visible.length === 0) {
+      const p = document.createElement('p');
+      p.style.cssText = 'font-size: 13px; color: #888; margin: 8px 0 0;';
+      p.textContent = 'No other opted-in users seen on your configured relays yet. Announcements repeat every minute; peers disappear after about 3 minutes of silence.';
+      rows.appendChild(p);
+      return;
+    }
+    for (const peer of visible) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid #262626;';
+      const info = document.createElement('div');
+      info.style.minWidth = '0';
+      const nameEl = document.createElement('div');
+      nameEl.style.cssText = 'font-size: 14px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
+      nameEl.textContent = peer.name; // remote-supplied: textContent only, never innerHTML
+      const subEl = document.createElement('div');
+      subEl.style.cssText = 'font-size: 12px; color: #888; margin-top: 2px;';
+      subEl.textContent = `${peer.publicKey.slice(0, 8)}… • seen ${formatAgo(peer.lastSeen)} • ${peer.relays.length} relay${peer.relays.length === 1 ? '' : 's'}`;
+      info.append(nameEl, subEl);
+      const addBtn = document.createElement('button');
+      addBtn.textContent = 'Add';
+      addBtn.style.cssText = 'padding: 7px 16px; background: #22c55e; color: #000; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer; flex-shrink: 0;';
+      addBtn.addEventListener('click', () => {
+        storage.addContact({
+          name: peer.name,
+          publicKey: peer.publicKey,
+          addresses: [],
+          relays: peer.relays,
+          state: 'offline',
+          addedAt: Date.now(),
+        });
+        showToast(`Added contact: ${peer.name}`);
+        refreshData();
+      });
+      row.append(info, addBtn);
+      rows.appendChild(row);
+    }
+  }
+
+  /** Start/stop opt-in discovery to match current settings. Memory-only; opt-out clears peers. */
+  function syncDiscovery(): void {
+    settings = storage.getSettings();
+    if (!settings.discoverable) {
+      if (discoveryService) {
+        discoveryService.stop();
+        discoveryService = null;
+      }
+      nearbyPeers = [];
+      return;
+    }
+    const config = {
+      privateKeyHex: settings.privateKey,
+      publicKey: settings.publicKey,
+      userName: settings.userName,
+      relays: [...settings.nostrRelays],
+    };
+    if (discoveryService?.matches(config)) return;
+    discoveryService?.stop();
+    discoveryService = new DiscoveryService({
+      config,
+      isBlocked: (pk) =>
+        storage.getContacts().some((c) => c.publicKey.toLowerCase() === pk.toLowerCase() && c.blocked),
+      onPeers: (peers) => {
+        nearbyPeers = peers;
+        if (nearbySectionEl) updateNearbySection();
+        else if (activeTab === 'contacts') renderActiveTab();
+      },
+    });
+    discoveryService.start();
+  }
+
   function refreshData() {
     contacts = storage.getContacts();
     events = storage.getEvents();
@@ -288,10 +408,12 @@ function launchMain(root: HTMLElement, sessionKey: string) {
 
     renderTabs();
     renderActiveTab();
+    syncDiscovery();
   }
 
   renderTabs();
   renderActiveTab();
+  syncDiscovery();
 
   root.appendChild(appContainer);
 }
