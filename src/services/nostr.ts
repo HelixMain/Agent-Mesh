@@ -8,12 +8,22 @@
  *   - Inbound: event.pubkey IS the sender (1-layer wrap from agent-voice)
  *   - Inbound 3-layer NIP-17: inner is kind:13 seal → decrypt with seal.pubkey
  *   - Signal payload: {type, call_id, sdp?, candidate?, reason?}
+ *   - Authentication (round 4): the outer kind:1059 event signature
+ *     and id hash are verified before decrypting, and for 3-layer
+ *     NIP-17 the inner kind:13 seal signature/hash are verified too.
+ *     A signal handler only ever sees a senderPk that has been
+ *     cryptographically verified — tampered or wrong-signer events
+ *     are dropped.
+ *   - NIP-42: relay AUTH challenges are answered with a signed
+ *     kind:22242 event (relay + challenge tags) on the same socket.
  */
 
 import {
   generateSecretKey,
   getPublicKey,
   finalizeEvent,
+  getEventHash,
+  verifyEvent,
   nip44,
 } from 'nostr-tools';
 
@@ -54,6 +64,73 @@ export function bytesToHex(b: Uint8Array): string {
   return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
+/** Structural shape of a signed Nostr event as received from a relay. */
+export interface SignedEventLike {
+  id: string;
+  pubkey: string;
+  created_at: number;
+  kind: number;
+  tags: string[][];
+  content: string;
+  sig: string;
+}
+
+function isHexLen(s: unknown, len: number): boolean {
+  return typeof s === 'string' && s.length === len && /^[0-9a-fA-F]+$/.test(s);
+}
+
+/**
+ * Verify that an event's id matches its hash and its signature is
+ * valid for its claimed pubkey. Throws on any failure; callers that
+ * prefer a boolean should use verifySignedEvent.
+ */
+export function assertValidSignedEvent(event: SignedEventLike, expectedKind?: number): void {
+  if (!event || typeof event !== 'object') throw new Error('event is not an object');
+  if (expectedKind !== undefined && event.kind !== expectedKind) {
+    throw new Error(`unexpected event kind ${event.kind}, expected ${expectedKind}`);
+  }
+  if (!isHexLen(event.id, 64)) throw new Error('event id is not 64 hex chars');
+  if (!isHexLen(event.pubkey, 64)) throw new Error('event pubkey is not 64 hex chars');
+  if (!isHexLen(event.sig, 128)) throw new Error('event sig is not 128 hex chars');
+  if (typeof event.created_at !== 'number' || !Number.isFinite(event.created_at)) {
+    throw new Error('event created_at is not a number');
+  }
+  if (!Array.isArray(event.tags) || !event.tags.every(t => Array.isArray(t) && t.every(x => typeof x === 'string'))) {
+    throw new Error('event tags are malformed');
+  }
+  if (typeof event.content !== 'string') throw new Error('event content is not a string');
+  if (getEventHash(event) !== event.id.toLowerCase()) throw new Error('event id hash mismatch');
+  if (!verifyEvent(event)) throw new Error('invalid event signature');
+}
+
+export function verifySignedEvent(event: unknown, expectedKind?: number): boolean {
+  try {
+    assertValidSignedEvent(event as SignedEventLike, expectedKind);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** NIP-42 authentication event kind. */
+export const AUTH_KIND = 22242;
+
+/**
+ * Build the signed kind:22242 response to a relay AUTH challenge.
+ * The relay tag must be the exact URL of the relay that issued the
+ * challenge; the challenge tag echoes its challenge string.
+ */
+export function buildAuthEvent(ourSk: SecKey, relayUrl: string, challenge: string) {
+  if (!challenge || challenge.length > 512) throw new Error('invalid AUTH challenge');
+  if (!relayUrl) throw new Error('missing relay URL for AUTH event');
+  return finalizeEvent({
+    kind: AUTH_KIND,
+    content: '',
+    tags: [['relay', relayUrl], ['challenge', challenge]],
+    created_at: Math.floor(Date.now() / 1000),
+  }, ourSk);
+}
+
 // Build a 1-layer kind:1059 gift wrap (content = NIP-44 encrypt, signed by sender)
 export function buildSignalEvent(senderSk: SecKey, recipientPk: PubKeyHex, payload: string): object {
   const convKey = nip44.v2.utils.getConversationKey(senderSk, recipientPk);
@@ -65,30 +142,50 @@ export function buildSignalEvent(senderSk: SecKey, recipientPk: PubKeyHex, paylo
   }, senderSk);
 }
 
-// Decrypt a kind:1059 event — handles both 1-layer and 3-layer NIP-17
+// Decrypt a kind:1059 event — handles both 1-layer and 3-layer NIP-17.
+// The outer signature/hash is verified BEFORE decrypting, and for
+// 3-layer events the inner seal signature/hash is verified before
+// the rumor is trusted. Throws on any verification failure, so a
+// tampered or wrong-signer event never yields a senderPk.
 export function decryptSignalEvent(
-  event: { pubkey: string; content: string },
+  event: SignedEventLike,
   ourSk: SecKey,
 ): { plaintext: string; senderPk: PubKeyHex } {
+  assertValidSignedEvent(event, 1059);
+
   // Outer layer: ECDH(our_seckey, event.pubkey)
   const outerConvKey = nip44.v2.utils.getConversationKey(ourSk, event.pubkey);
   const outer = nip44.v2.decrypt(event.content, outerConvKey);
 
   // Probe for 3-layer NIP-17: outer decrypts to a kind:13 seal JSON
-  try {
-    const inner = JSON.parse(outer) as Record<string, unknown>;
-    if (inner?.kind === 13 && typeof inner.pubkey === 'string' && typeof inner.content === 'string') {
-      const sealConvKey = nip44.v2.utils.getConversationKey(ourSk, inner.pubkey as string);
-      const rumorStr = nip44.v2.decrypt(inner.content as string, sealConvKey);
-      const rumor = JSON.parse(rumorStr) as Record<string, unknown>;
-      const content = rumor?.kind === 14 && typeof rumor.content === 'string'
-        ? rumor.content as string
-        : rumorStr;
-      return { plaintext: content, senderPk: inner.pubkey as string };
+  let inner: Record<string, unknown> | null = null;
+  try { inner = JSON.parse(outer) as Record<string, unknown>; } catch { inner = null; }
+  if (inner?.kind === 13) {
+    const seal = inner as unknown as SignedEventLike;
+    // Inner signature verification: seal id hash + signature must be
+    // valid for the seal's claimed pubkey (the authenticated sender).
+    assertValidSignedEvent(seal, 13);
+    const sealConvKey = nip44.v2.utils.getConversationKey(ourSk, seal.pubkey);
+    const rumorStr = nip44.v2.decrypt(seal.content, sealConvKey);
+    const rumor = JSON.parse(rumorStr) as Record<string, unknown>;
+    // The rumor author must be the seal signer; if the rumor carries
+    // an id, its hash must match the rumor contents.
+    if (typeof rumor?.pubkey === 'string' && rumor.pubkey !== seal.pubkey) {
+      throw new Error('rumor pubkey does not match seal signer');
     }
-  } catch {}
+    if (typeof rumor?.id === 'string') {
+      const expected = getEventHash(rumor as unknown as SignedEventLike);
+      if (expected !== (rumor.id as string).toLowerCase()) {
+        throw new Error('rumor id hash mismatch');
+      }
+    }
+    const content = rumor?.kind === 14 && typeof rumor.content === 'string'
+      ? rumor.content as string
+      : rumorStr;
+    return { plaintext: content, senderPk: seal.pubkey };
+  }
 
-  // 1-layer: outer IS the signal JSON (event.pubkey = real sender)
+  // 1-layer: outer IS the signal JSON (event.pubkey = verified sender)
   return { plaintext: outer, senderPk: event.pubkey };
 }
 
@@ -107,6 +204,10 @@ export class NostrRelay {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private signalHandlers: Array<(s: IncomingSignal) => void> = [];
   private statusHandlers: Array<(connected: boolean) => void> = [];
+  private authHandlers: Array<(authenticated: boolean) => void> = [];
+  private authenticated = false;
+  private authEventId: string | null = null;
+  private answeredChallenges = new Map<string, number>(); // challenge -> expiry (epoch ms)
 
   constructor(
     private readonly url: string,
@@ -123,6 +224,16 @@ export class NostrRelay {
 
   get isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** True once this relay has accepted our NIP-42 AUTH response. */
+  get isAuthenticated(): boolean {
+    return this.authenticated;
+  }
+
+  onAuthChange(cb: (authenticated: boolean) => void): () => void {
+    this.authHandlers.push(cb);
+    return () => { this.authHandlers = this.authHandlers.filter(h => h !== cb); };
   }
 
   onSignal(cb: (s: IncomingSignal) => void): () => void {
@@ -143,8 +254,17 @@ export class NostrRelay {
   disconnect(): void {
     this.closed = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.answeredChallenges.clear();
+    this.authEventId = null;
+    this._setAuthenticated(false);
     this.ws?.close();
     this.ws = null;
+  }
+
+  private _setAuthenticated(value: boolean): void {
+    if (this.authenticated === value) return;
+    this.authenticated = value;
+    this.authHandlers.forEach(h => h(value));
   }
 
   private _doConnect(): void {
@@ -166,7 +286,13 @@ export class NostrRelay {
       ws.onmessage = (e: MessageEvent) => {
         try {
           const msg = JSON.parse(e.data as string) as unknown[];
-          if (msg[0] === 'EVENT' && msg[1] === this.subId) {
+          if (msg[0] === 'AUTH' && typeof msg[1] === 'string') {
+            this._answerAuthChallenge(msg[1], ws);
+          } else if (msg[0] === 'OK' && this.authEventId && msg[1] === this.authEventId) {
+            const ok = msg[2] === true;
+            if (!ok) console.warn('[NostrRelay] relay rejected AUTH:', String(msg[3] ?? ''));
+            this._setAuthenticated(ok);
+          } else if (msg[0] === 'EVENT' && msg[1] === this.subId) {
             this._handleEvent(msg[2] as Record<string, unknown>);
           }
         } catch {}
@@ -174,6 +300,8 @@ export class NostrRelay {
 
       ws.onerror = () => {};
       ws.onclose = () => {
+        this.authEventId = null;
+        this._setAuthenticated(false);
         this.statusHandlers.forEach(h => h(false));
         if (!this.closed) {
           this.reconnectTimer = setTimeout(() => {
@@ -185,11 +313,28 @@ export class NostrRelay {
     } catch {}
   }
 
+  /** Answer a NIP-42 AUTH challenge from this relay on this socket. */
+  private _answerAuthChallenge(challenge: string, ws: WebSocket): void {
+    const now = Date.now();
+    for (const [c, expiry] of this.answeredChallenges) {
+      if (expiry <= now) this.answeredChallenges.delete(c);
+    }
+    if (this.answeredChallenges.has(challenge)) return; // answer each challenge once
+    try {
+      const authEvent = buildAuthEvent(this.ourSk, this.url, challenge);
+      this.answeredChallenges.set(challenge, now + 5 * 60_000);
+      this.authEventId = authEvent.id;
+      ws.send(JSON.stringify(['AUTH', authEvent]));
+    } catch (err) {
+      console.warn('[NostrRelay] failed to answer AUTH challenge:', err);
+    }
+  }
+
   private _handleEvent(event: Record<string, unknown>): void {
     if (event.kind !== 1059) return;
     try {
       const { plaintext, senderPk } = decryptSignalEvent(
-        event as { pubkey: string; content: string },
+        event as unknown as SignedEventLike,
         this.ourSk,
       );
       const signal = JSON.parse(plaintext) as SignalPayload;
@@ -211,18 +356,42 @@ export class NostrRelay {
   }
 }
 
-/** Fire-and-forget: publish a signal event to a list of extra relay URLs (used for contacts on different relays). */
+/**
+ * Fire-and-forget: publish a signal event to a list of extra relay
+ * URLs (used for contacts on different relays). If a relay answers
+ * with a NIP-42 AUTH challenge, we respond with a signed AUTH event
+ * and re-send the signal once the relay accepts it.
+ */
 export function sendToRelays(urls: string[], senderSk: SecKey, recipientPk: PubKeyHex, signal: SignalPayload): void {
   if (!urls.length) return;
-  const event = buildSignalEvent(senderSk, recipientPk, JSON.stringify(signal));
+  const event = buildSignalEvent(senderSk, recipientPk, JSON.stringify(signal)) as SignedEventLike;
   for (const url of urls) {
     try {
       const ws = new WebSocket(url);
+      let authEventId: string | null = null;
+      let resentAfterAuth = false;
+      const timer = setTimeout(() => ws.close(), 10000);
       ws.onopen = () => {
         ws.send(JSON.stringify(['EVENT', event]));
-        setTimeout(() => ws.close(), 4000);
       };
-      ws.onerror = () => ws.close();
+      ws.onmessage = (e: MessageEvent) => {
+        try {
+          const msg = JSON.parse(e.data as string) as unknown[];
+          if (msg[0] === 'AUTH' && typeof msg[1] === 'string') {
+            const authEvent = buildAuthEvent(senderSk, url, msg[1]);
+            authEventId = authEvent.id;
+            ws.send(JSON.stringify(['AUTH', authEvent]));
+          } else if (msg[0] === 'OK' && authEventId && msg[1] === authEventId && msg[2] === true && !resentAfterAuth) {
+            resentAfterAuth = true;
+            ws.send(JSON.stringify(['EVENT', event]));
+          } else if (msg[0] === 'OK' && msg[1] === event.id) {
+            clearTimeout(timer);
+            ws.close();
+          }
+        } catch {}
+      };
+      ws.onerror = () => { clearTimeout(timer); ws.close(); };
+      ws.onclose = () => clearTimeout(timer);
     } catch {}
   }
 }
