@@ -86,13 +86,39 @@ the upgraded tools: `npm run lint` exit 0, `npm test` 66/66 passed,
 | Nearby peer shown in UI | `src/index.ts:340-352` | Remote-supplied name/relays rendered with `textContent`, never `innerHTML` (XSS-safe) | OK |
 | TURN credentials fetch | `src/services/callManager.ts:208-224` | Configured HTTPS URL first, loopback HTTP fallback; 2.5 s timeout | Accepted risk (loopback) |
 
-Residual gaps, stated not hidden:
+### Closed after the first sweep (Wave 3, legacy path)
 
-1. A verified but unknown sender may still ring the shipped UI (no contact
-   allowlist) by design; the user sees an unknown contact and can decline
-   or block. The new adapter/room path is stricter: it refuses offers
-   without a valid Card Genesis.
-2. Blocking a contact does not end an in-progress call; it applies to the
-   next offer.
-3. The shipped legacy call path does not yet check Card Genesis; only the
-   new mesh room does (not wired into the UI yet).
+1. **Unknown verified senders cannot ring.** The shipped path now drops
+   any offer whose sender is not a stored contact (`callManager.ts`,
+   offer branch) before ringing or media.
+2. **Blocking acts on the live call.** `storage.onContactsChange` notifies
+   the call manager; blocking or deleting the peer ends the current call
+   immediately instead of waiting for the next offer.
+3. **The legacy path requires Card Genesis.** Outbound offers and answers
+   attach this device's card (`legacyCard.buildSelfCard`), and inbound
+   offers and answers are refused unless the peer card verifies for the
+   signalling sender, carries live audio, and matches the contact's pinned
+   fingerprint when one exists. The legacy wire is shared with Mesh-Voice,
+   so a card issued for either door is accepted, but never an unsigned or
+   wrong-sender one.
+
+Regression tests: `tests/legacy-card-gate.test.ts` (11 tests, unknown
+sender, missing card, wrong signer, pinned mismatch, answer gate, live
+block, cross-door card, no-audio card, outbound card attachment),
+`tests/blocked-contact.test.ts`.
+
+Live check after the gate: `npm run smoke:layer2` against Mesh-Voice
+VERDICT PASS (discovered, Connected, context kept, clean hangup, no
+warnings), so the stricter gate did not break cross-repo interop.
+
+Remaining notes, stated not hidden:
+
+1. A contact whose card would be accepted can still call; the allowlist is
+   the contact list itself, which the user controls.
+2. The legacy path does not negotiate video capability from the card; a
+   Mesh-Voice peer that declares `videoSend: false` may still receive our
+   video if the user enables the camera. The adapter/room path does
+   negotiate this. Tracked as a follow-up.
+3. Pinning is optional: a contact without `cardFingerprint` trusts the
+   first valid card it sees (TOFU). Pinning happens only when a card is
+   attached through discovery/QR, which is not wired into the UI yet.

@@ -2,6 +2,7 @@ import { Contact, ActiveCallState, CallStats, InCallChatMessage, CallEvent } fro
 import { audioSynth } from './audioSynthesizer';
 import { storage } from './storage';
 import { NostrRelay, hexToBytes, SignalPayload, DEFAULT_RELAY, sendToRelays, isAnswerExpected } from './nostr';
+import { buildSelfCard, verifyLegacyPeerCard } from './legacyCard';
 
 export type CallStateListener = (state: ActiveCallState, contact: Contact | null) => void;
 export type StatsListener = (stats: CallStats) => void;
@@ -22,6 +23,11 @@ function randomHex(n = 16): string {
 }
 
 class CallManager {
+  constructor() {
+    // Blocking a contact must act on the call in progress, not the next one.
+    storage.onContactsChange((contacts) => this._onContactsChanged(contacts));
+  }
+
   // ── state ──────────────────────────────────────────────────────────────
   private currentState: ActiveCallState = 'idle';
   private currentContact: Contact | null = null;
@@ -75,6 +81,17 @@ class CallManager {
     } catch (err) {
       console.warn('[CallManager] relay init failed:', err);
     }
+  }
+
+  /** Contacts changed (block/unblock/delete): apply to the live call now. */
+  private _onContactsChanged(contacts: Contact[]): void {
+    if (this.currentState === 'idle' || this.currentState === 'ended') return;
+    const peerPk = (this.isIncoming ? this.pendingCallerPk : this.currentContact?.publicKey)?.toLowerCase();
+    if (!peerPk) return;
+    const contact = contacts.find(c => c.publicKey.toLowerCase() === peerPk);
+    if (contact && !contact.blocked) return;
+    console.info('[CallManager] peer blocked or removed, ending call');
+    this.endCall(this.currentState === 'connected' ? undefined : 'incoming_declined');
   }
 
   /** Disconnect relay and stop receiving calls (go offline). */
@@ -309,6 +326,23 @@ class CallManager {
 
   private _onIncomingSignal(signal: SignalPayload, senderPk: string): void {
     if (signal.type === 'offer') {
+      // Authorization, fail closed, before any ringing or media:
+      //  1. only a known contact may ring (an unknown verified signer
+      //     cannot cold-call the shipped path),
+      //  2. a blocked contact can never ring,
+      //  3. the offer must carry a Card Genesis that verifies for this
+      //     sender (and the pinned fingerprint when one exists).
+      const contacts = storage.getContacts();
+      const known = contacts.find(c =>
+        c.publicKey.toLowerCase() === senderPk.toLowerCase()
+      );
+      if (!known || known.blocked) return;
+      const auth = verifyLegacyPeerCard(signal.card, senderPk, known.cardFingerprint);
+      if (!auth.ok) {
+        console.warn('[CallManager] offer refused:', auth.reason);
+        return;
+      }
+
       // Mid-call renegotiation (e.g. voice -> video upgrade): same
       // call_id, same peer identity, already-connected peer
       // connection. Answer it in place; do not treat it as a new call.
@@ -326,19 +360,7 @@ class CallManager {
       }
       if (this.currentState !== 'idle') return; // already in a call
 
-      const contacts = storage.getContacts();
-      const known = contacts.find(c =>
-        c.publicKey.toLowerCase() === senderPk.toLowerCase()
-      );
-      // Authorization: a blocked contact can never ring this device.
-      // Drop silently so a blocked caller learns nothing from the UI.
-      if (known?.blocked) return;
-      const contact: Contact = known ?? {
-        name: senderPk.slice(0, 8) + '…',
-        publicKey: senderPk,
-        addresses: [],
-        state: 'online',
-      };
+      const contact: Contact = known;
 
       this.pendingCallerPk = senderPk;
       this.activeCallId = signal.call_id;
@@ -365,6 +387,16 @@ class CallManager {
       // reachable on several relays may answer our fanned-out offer
       // once per relay; later copies arrive in stable state).
       if (!isAnswerExpected(this.pc.signalingState)) return;
+      // The callee must prove the same identity as the contact we called.
+      const answerAuth = verifyLegacyPeerCard(
+        signal.card,
+        senderPk,
+        this.currentContact?.cardFingerprint,
+      );
+      if (!answerAuth.ok) {
+        console.warn('[CallManager] answer refused:', answerAuth.reason);
+        return;
+      }
       this.pc.setRemoteDescription(
         new RTCSessionDescription({ type: 'answer', sdp: signal.sdp })
       ).catch(err => console.warn('[CallManager] setRemoteDescription(answer):', err));
@@ -404,7 +436,11 @@ class CallManager {
     this.hasVideo = true;
     this.isCameraOff = false;
     this.notifyMedia();
-    this.relay?.sendSignal(senderPk, { type: 'answer', call_id: this.activeCallId, sdp: answer.sdp! });
+    let renegCard;
+    try { renegCard = buildSelfCard(storage.getSettings()); } catch { /* card optional mid-call */ }
+    this.relay?.sendSignal(senderPk, {
+      type: 'answer', call_id: this.activeCallId, sdp: answer.sdp!, card: renegCard,
+    });
   }
 
   /** Voice -> video escalation within the same call (same call_id/peer). */
@@ -471,10 +507,20 @@ class CallManager {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
+      let selfCard;
+      try {
+        selfCard = buildSelfCard(storage.getSettings());
+      } catch (err) {
+        console.warn('[CallManager] cannot mint Card Genesis:', err);
+        this._showCallError('Identity card unavailable — re-import your key');
+        this.endCall('outgoing_error');
+        return;
+      }
       const offerSignal: SignalPayload = {
         type: 'offer',
         call_id: this.activeCallId!,
         sdp: offer.sdp!,
+        card: selfCard,
       };
       const sent = this.relay.sendSignal(contact.publicKey, offerSignal);
       // Also deliver to any relays the contact specified (they may not share ours)
@@ -534,10 +580,19 @@ class CallManager {
       await pc.setLocalDescription(answer);
 
       if (this.relay && this.pendingCallerPk && this.activeCallId) {
+        let answerCard;
+        try {
+          answerCard = buildSelfCard(storage.getSettings());
+        } catch (err) {
+          console.warn('[CallManager] cannot mint Card Genesis:', err);
+          this.endCall('incoming_error');
+          return;
+        }
         this.relay.sendSignal(this.pendingCallerPk, {
           type: 'answer',
           call_id: this.activeCallId,
           sdp: answer.sdp!,
+          card: answerCard,
         });
       }
 

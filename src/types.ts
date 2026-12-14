@@ -14,6 +14,8 @@ export interface Contact {
   state?: ContactState;
   lastWorkingAddress?: string;
   addedAt?: number;
+  /** Pinned Card Genesis fingerprint once this contact has proven one. */
+  cardFingerprint?: string;
 }
 
 export type CallEventType = 

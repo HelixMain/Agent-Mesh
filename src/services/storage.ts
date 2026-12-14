@@ -85,7 +85,17 @@ const SEED_CONTACTS: Contact[] = [
 
 const SEED_EVENTS: CallEvent[] = [];
 
+type ContactsListener = (contacts: Contact[]) => void;
+
 class StorageService {
+  private contactListeners = new Set<ContactsListener>();
+
+  /** Subscribe to contact changes (add/block/delete/import). */
+  onContactsChange(cb: ContactsListener): () => void {
+    this.contactListeners.add(cb);
+    return () => this.contactListeners.delete(cb);
+  }
+
   getSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) {
@@ -152,6 +162,7 @@ class StorageService {
 
   saveContacts(contacts: Contact[]): void {
     localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(contacts));
+    this.contactListeners.forEach((cb) => cb([...contacts]));
   }
 
   addContact(contact: Contact): boolean {

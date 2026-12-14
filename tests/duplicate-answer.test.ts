@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { isAnswerExpected } from '../src/services/nostr';
+import { generateSecretKey } from 'nostr-tools';
+import { buildCardGenesis, secp256k1Signer } from '../src/services/mesh/card';
 
 // Regression: duplicate-answer stable-state warning (Layer-2 smoke).
 // Root cause proven by A/B: our caller fans the offer out to every
@@ -35,6 +37,16 @@ describe('exactly one answer acted on', () => {
   });
 
   it('CallManager applies the first answer and ignores the duplicate in stable state', () => {
+    const sk = Array.from(generateSecretKey()).map((b) => b.toString(16).padStart(2, '0')).join('');
+    const signer = secp256k1Signer(sk);
+    const card = buildCardGenesis({
+      curve: 'secp256k1',
+      identity: signer.publicKey,
+      protocol: 'agent-mesh-native',
+      abilities: { audio: true, videoSend: true, videoReceive: true, chat: true, trickleIce: true, storeAndForward: false },
+      relays: [],
+      expiry: Math.floor(Date.now() / 1000) + 600,
+    }, signer);
     const cm = callManager as unknown as Record<string, unknown>;
     const fakePc = {
       signalingState: 'have-local-offer',
@@ -43,17 +55,18 @@ describe('exactly one answer acted on', () => {
     cm.pc = fakePc;
     cm.activeCallId = 'call-1';
     cm.isSimulated = false;
+    cm.currentContact = { name: 'Peer', publicKey: signer.publicKey, addresses: [] };
     const onSignal = (cm._onIncomingSignal as (
       s: Record<string, unknown>, pk: string,
     ) => void).bind(cm);
-    const answer = { type: 'answer', call_id: 'call-1', sdp: 'v=0 fake-sdp' };
-    onSignal(answer, 'peer-pk');
+    const answer = { type: 'answer', call_id: 'call-1', sdp: 'v=0 fake-sdp', card };
+    onSignal(answer, signer.publicKey);
     expect(fakePc.setRemoteDescription).toHaveBeenCalledTimes(1);
     // Browser transitions to stable after the first answer applies;
     // a duplicate copy (second relay delivery) must be ignored.
     fakePc.signalingState = 'stable';
-    onSignal(answer, 'peer-pk');
-    onSignal(answer, 'peer-pk');
+    onSignal(answer, signer.publicKey);
+    onSignal(answer, signer.publicKey);
     expect(fakePc.setRemoteDescription).toHaveBeenCalledTimes(1);
   });
 });

@@ -18,6 +18,7 @@
  *     kind:22242 event (relay + challenge tags) on the same socket.
  */
 
+import type { MeshCardGenesis } from './mesh/types';
 import {
   generateSecretKey,
   getPublicKey,
@@ -36,6 +37,8 @@ export interface SignalPayload {
   sdp?: string;
   candidate?: RTCIceCandidateInit;
   reason?: string;
+  /** Signed Card Genesis; the legacy shipped path refuses offers without one. */
+  card?: MeshCardGenesis;
 }
 
 export interface IncomingSignal {
