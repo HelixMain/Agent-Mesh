@@ -4,13 +4,14 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
-    "preview": "vite preview --port=4173 --host=0.0.0.0",
     "clean": "rm -rf dist",
+    "dev": "vite --port=3000 --host=0.0.0.0",
     "lint": "tsc --noEmit",
+    "preview": "vite preview --port=4173 --host=0.0.0.0",
+    "smoke:layer2": "node scripts/layer2-interop-smoke.mjs",
     "test": "vitest run",
-    "smoke:layer2": "node scripts/layer2-interop-smoke.mjs"
+    "test:acceptance": "vitest run tests/mesh-acceptance.test.ts --reporter=verbose"
   },
   "dependencies": {
     "@noble/curves": "2.0.1",
