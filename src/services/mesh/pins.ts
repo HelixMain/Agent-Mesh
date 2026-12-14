@@ -18,7 +18,7 @@
  * peer cannot rotate a card by simply presenting a new one.
  */
 
-import type { MeshCardGenesis } from './types';
+import type { MeshCapabilities, MeshCardGenesis } from './types';
 
 export interface CardPin {
   /** Signalling identity this pin belongs to (lowercase hex). */
@@ -33,6 +33,8 @@ export interface CardPin {
   keyBinding: string;
   protocol: string;
   curve: string;
+  /** Capabilities from the verified card; used to decide video later. */
+  capabilities?: MeshCapabilities;
   /** Unix seconds when the pin was taken. */
   pinnedAt: number;
 }
@@ -86,6 +88,7 @@ export function pinFromCard(
     keyBinding: (card.bindings[0]?.public_key ?? card.identity).toLowerCase(),
     protocol: card.protocol,
     curve: card.curve,
+    capabilities: { ...card.abilities },
     pinnedAt: nowSec,
   };
 }

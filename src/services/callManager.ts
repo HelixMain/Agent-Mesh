@@ -5,6 +5,8 @@ import { NostrRelay, hexToBytes, SignalPayload, DEFAULT_RELAY, sendToRelays, isA
 import { buildSelfCard, verifyLegacyCredential } from './legacyCard';
 import { admitPeer, admissionReason } from './mesh/admission';
 import type { CardPin } from './mesh/pins';
+import { decideLegacyVideo, sdpHasVideo, type LegacyVideoDecision } from './legacyVideo';
+import type { MeshCardGenesis } from './mesh/types';
 
 export type CallStateListener = (state: ActiveCallState, contact: Contact | null) => void;
 export type StatsListener = (stats: CallStats) => void;
@@ -24,6 +26,10 @@ export interface SecurityCounters {
   pinMismatch: number;
   pinUnreachable: number;
   pinsWritten: number;
+  videoOffered: number;
+  videoDowngraded: number;
+  videoRefused: number;
+  lastVideoOutcome: { stage: string; code: string; reason: string } | null;
 }
 
 function randomHex(n = 16): string {
@@ -67,7 +73,15 @@ class CallManager {
     pinMismatch: 0,
     pinUnreachable: 0,
     pinsWritten: 0,
+    videoOffered: 0,
+    videoDowngraded: 0,
+    videoRefused: 0,
+    lastVideoOutcome: null,
   };
+  /** The peer card verified for the live call, if any. */
+  private currentPeerCard: MeshCardGenesis | null = null;
+  /** The remote offer carries video we must answer inactive. */
+  private refuseRemoteVideo = false;
   private isSimulated = false;
 
   // ── listeners ──────────────────────────────────────────────────────────
@@ -160,6 +174,40 @@ class CallManager {
     this.relayStatusListeners.add(cb);
     return () => this.relayStatusListeners.delete(cb);
   }
+  /** Record a video decision once: named outcome, counted, and logged. */
+  private _noteVideo(decision: LegacyVideoDecision, stage: string): void {
+    this.securityCounters.lastVideoOutcome = {
+      stage,
+      code: decision.code,
+      reason: decision.reason,
+    };
+    if (decision.code === 'video_offered') {
+      this.securityCounters.videoOffered++;
+    } else if (
+      decision.refuseRemoteVideo
+      || decision.code === 'video_card_invalid'
+      || decision.code === 'video_card_mismatch'
+      || decision.code === 'video_refused_undeclared'
+    ) {
+      this.securityCounters.videoRefused++;
+    } else {
+      this.securityCounters.videoDowngraded++;
+    }
+    console.info('[CallManager] video', stage, decision.code, decision.reason);
+  }
+
+  /** Answer a remote video m-line as inactive, never recvonly. */
+  private _refuseRemoteVideo(pc: RTCPeerConnection): void {
+    if (typeof pc.getTransceivers !== 'function') return;
+    for (const t of pc.getTransceivers()) {
+      const recvKind = (t as unknown as { receiver?: { track?: { kind?: string } } })
+        .receiver?.track?.kind;
+      const sendKind = (t as unknown as { sender?: { track?: { kind?: string } } })
+        .sender?.track?.kind;
+      if (recvKind === 'video' || sendKind === 'video') t.direction = 'inactive';
+    }
+  }
+
   getSecurityCounters(): Readonly<SecurityCounters> {
     return { ...this.securityCounters };
   }
@@ -397,7 +445,7 @@ class CallManager {
         !!renegPeerPk &&
         senderPk.toLowerCase() === renegPeerPk.toLowerCase();
       if (isRenegotiation && signal.sdp) {
-        this._handleRenegotiationOffer(signal.sdp, senderPk).catch(err =>
+        this._handleRenegotiationOffer(signal.sdp, senderPk, signal.card).catch(err =>
           console.warn('[CallManager] renegotiation failed:', err));
         return;
       }
@@ -412,9 +460,22 @@ class CallManager {
 
       this.currentContact = contact;
       this.isIncoming = true;
-      this.hasVideo = true;
+      // Same decision point for a callee: the verified card (and its pin)
+      // decides whether we send, receive, or refuse the video m-line.
+      const incomingPin = storage.getPeerPin(senderPk);
+      const incomingVideo = decideLegacyVideo({
+        card: signal.card,
+        senderPk,
+        pin: incomingPin,
+        intended: 'both',
+        remoteOfferHasVideo: sdpHasVideo(signal.sdp),
+      });
+      this._noteVideo(incomingVideo, 'incoming-offer');
+      this.currentPeerCard = signal.card ?? null;
+      this.refuseRemoteVideo = sdpHasVideo(signal.sdp) && !incomingVideo.receive;
+      this.hasVideo = incomingVideo.send;
       this.isMuted = false;
-      this.isCameraOff = false;
+      this.isCameraOff = !incomingVideo.send;
       this.chatMessages = [];
       this.currentState = 'ringing';
       this.notifyState();
@@ -449,6 +510,15 @@ class CallManager {
         this.securityCounters.pinUnreachable++;
         console.warn('[CallManager] pin store unreachable; call allowed, not pinned');
       }
+      if (signal.card) {
+        this.currentPeerCard = signal.card;
+        this._noteVideo(decideLegacyVideo({
+          card: signal.card,
+          senderPk,
+          pin: storage.getPeerPin(senderPk),
+          intended: 'send',
+        }), 'answer');
+      }
       this.pc.setRemoteDescription(
         new RTCSessionDescription({ type: 'answer', sdp: signal.sdp })
       ).then(() => {
@@ -473,11 +543,25 @@ class CallManager {
   }
 
   /** Answer a mid-call renegotiation offer (video upgrade) in place. */
-  private async _handleRenegotiationOffer(sdp: string, senderPk: string): Promise<void> {
+  private async _handleRenegotiationOffer(
+    sdp: string,
+    senderPk: string,
+    card?: MeshCardGenesis,
+  ): Promise<void> {
     if (!this.pc || !this.activeCallId) return;
     await this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp }));
-    // If we have no local video track yet, get one so video flows both ways.
-    if (this.localStream && this.localStream.getVideoTracks().length === 0) {
+    // A mid-call upgrade is still a video decision: the card from this
+    // offer (already verified by the offer gate) decides send/receive.
+    const upgrade = decideLegacyVideo({
+      card: card ?? this.currentPeerCard ?? undefined,
+      senderPk,
+      pin: storage.getPeerPin(senderPk),
+      intended: 'both',
+      remoteOfferHasVideo: sdpHasVideo(sdp),
+    });
+    this._noteVideo(upgrade, 'renegotiation');
+    if (!upgrade.receive) this._refuseRemoteVideo(this.pc);
+    if (upgrade.send && this.localStream && this.localStream.getVideoTracks().length === 0) {
       try {
         const vs = await this.acquireMedia(true);
         const track = vs.getVideoTracks()[0];
@@ -490,8 +574,8 @@ class CallManager {
     }
     const answer = await this.pc.createAnswer();
     await this.pc.setLocalDescription(answer);
-    this.hasVideo = true;
-    this.isCameraOff = false;
+    this.hasVideo = upgrade.send || upgrade.receive;
+    this.isCameraOff = !upgrade.send;
     this.notifyMedia();
     let renegCard;
     try { renegCard = buildSelfCard(storage.getSettings()); } catch { /* card optional mid-call */ }
@@ -505,6 +589,16 @@ class CallManager {
     if (!this.pc || !this.localStream || !this.activeCallId || this.isSimulated) return;
     const peerPk = this.isIncoming ? this.pendingCallerPk : this.currentContact?.publicKey;
     if (!peerPk || !this.relay) return;
+    const pin = storage.getPeerPin(peerPk);
+    const decision = decideLegacyVideo({
+      card: this.currentPeerCard ?? undefined,
+      senderPk: peerPk,
+      pin,
+      pinnedCapabilities: pin.state === 'pinned' ? pin.pin.capabilities : undefined,
+      intended: 'send',
+    });
+    this._noteVideo(decision, 'upgrade');
+    if (!decision.send) return; // audio continues, video stays off
     let videoTrack = this.localStream.getVideoTracks()[0];
     if (!videoTrack) {
       const vs = await this.acquireMedia(true);
@@ -544,6 +638,18 @@ class CallManager {
 
     this.currentContact = contact;
     this.isIncoming = false;
+    // One video decision, read before the media factory: video is offered
+    // only when the peer's verified card declares it can receive video.
+    const outgoingPin = storage.getPeerPin(contact.publicKey);
+    const videoDecision = decideLegacyVideo({
+      senderPk: contact.publicKey,
+      pin: outgoingPin,
+      pinnedCapabilities: outgoingPin.state === 'pinned' ? outgoingPin.pin.capabilities : undefined,
+      intended: 'send',
+    });
+    this._noteVideo(videoDecision, 'outgoing');
+    this.refuseRemoteVideo = false;
+    video = video && videoDecision.send;
     this.hasVideo = video;
     this.isMuted = false;
     this.isCameraOff = !video;
@@ -631,6 +737,7 @@ class CallManager {
           new RTCSessionDescription({ type: 'offer', sdp: this.pendingOfferSdp })
         );
       }
+      if (this.refuseRemoteVideo) this._refuseRemoteVideo(pc);
       this.localStream.getTracks().forEach(t => pc.addTrack(t, this.localStream!));
 
       const answer = await pc.createAnswer();
@@ -686,6 +793,8 @@ class CallManager {
     // A pin candidate belongs to one call; a declined or ended call must
     // not leave one behind for the next answer to store.
     this.pendingPeerPin = null;
+    this.currentPeerCard = null;
+    this.refuseRemoteVideo = false;
     const duration = this.getCallDuration();
     const contact = this.currentContact;
     const incoming = this.isIncoming;
