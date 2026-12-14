@@ -325,20 +325,25 @@ class CallManager {
         return;
       }
       if (this.currentState !== 'idle') return; // already in a call
-      this.pendingCallerPk = senderPk;
-      this.activeCallId = signal.call_id;
-      this.pendingOfferSdp = signal.sdp ?? null;
-      this.isSimulated = false;
 
       const contacts = storage.getContacts();
-      const contact: Contact = contacts.find(c =>
+      const known = contacts.find(c =>
         c.publicKey.toLowerCase() === senderPk.toLowerCase()
-      ) ?? {
+      );
+      // Authorization: a blocked contact can never ring this device.
+      // Drop silently so a blocked caller learns nothing from the UI.
+      if (known?.blocked) return;
+      const contact: Contact = known ?? {
         name: senderPk.slice(0, 8) + '…',
         publicKey: senderPk,
         addresses: [],
         state: 'online',
       };
+
+      this.pendingCallerPk = senderPk;
+      this.activeCallId = signal.call_id;
+      this.pendingOfferSdp = signal.sdp ?? null;
+      this.isSimulated = false;
 
       this.currentContact = contact;
       this.isIncoming = true;
