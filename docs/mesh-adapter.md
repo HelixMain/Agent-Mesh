@@ -155,3 +155,22 @@ crosstalk, so audio, chat and replies cannot bleed between peers.
 - All of the above use the fake-device harness (in-memory relay, fake
   media), not real cameras or phones. The physical Meshenger LAN proof
   stays blocked-physical.
+
+## Live smoke against the running Mesh-Voice endpoint
+
+Run 2026-12-14 with the shipped defaults unmodified
+(`wss://relay.primal.net` + `wss://nos.lol`), mesh-voice Layer-2
+pubkey `f171f528…` discovered, added and called from the built UI:
+
+```
+MESH_AGENT_PUBKEY=f171f528… npm run smoke:layer2
+VERDICT PASS  (discovered: true, callStatus: Connected,
+videoFramesSent 48 -> 88 after escalation, contextKept: true,
+hangupClean: true, warns: [], errors: [])
+```
+
+Caveats that still hold: Chrome's fake camera/microphone, the callee
+is the aiortc endpoint (not a human), chat delivery is read over the
+data channel on our side, and inbound video is drained by mesh-voice
+with no avatar track on that door. The physical Meshenger phone LAN
+proof remains blocked-physical.
