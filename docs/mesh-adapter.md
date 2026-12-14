@@ -15,10 +15,11 @@ defaults, and no UI imports the module yet.
 |---|---|---|
 | discover | MKD-20 kind 22242 announce | same announce + Ed25519-issued card |
 | authenticate | secp256k1 Card Genesis | Ed25519 Card Genesis binding the secp256k1 key |
-| offer / answer | 1-layer kind 1059 | 3-layer NIP-17 gift wrap |
+| offer / answer | 1-layer kind 1059 | 1-layer kind 1059 (3-layer accepted inbound) |
+| auth | card on offer and answer | Ed25519 card on the answer |
 | ICE | trickled `ice` signals | candidates inside the SDP, no trickle |
 | audio | WebRTC track both ways | WebRTC track in; video is receive-only |
-| chat | SCTP data channel + `chat` signal | not supported (declared `chat: false`) |
+| chat | SCTP data channel + `chat` signal | spoken + textual chat (declared `chat: true`) |
 | hangup | `hangup` signal | `hangup` signal |
 | store-and-forward | no | no |
 
@@ -29,10 +30,11 @@ Signals ride Nostr relays. All of them are verified before use.
 - **Native**: kind 1059, content = NIP-44 v2 encrypt(JSON payload,
   ECDH(our secret, recipient pubkey)), tags `[["p", recipient]]`, signed
   by the sender. `event.pubkey` is the authenticated sender.
-- **Meshenger**: kind 1059 signed by a throwaway key wraps a kind 13
-  seal signed by the sender, which encrypts a kind 14 rumor carrying the
-  payload. Inbound accepts both shapes; outbound on this door is always
-  3-layer. Seal and rumor are verified exactly as in `nostr.ts`
+- **Meshenger**: 1-layer kind 1059, same payload encryption as the
+  native door, matching Mesh-Voice's wire (it sends and accepts only
+  1-layer). 3-layer NIP-17 gift wraps (kind 1059 signed by a throwaway
+  key wrapping a kind 13 seal and kind 14 rumor) are still accepted
+  inbound for older peers and verified as in `nostr.ts`
   (`decryptSignalEvent`).
 - **Payload**: `{type, call_id, sdp?, candidate?, reason?, text?, card?,
   caps?}` where `type` is `offer | answer | ice | hangup | chat`.
@@ -77,8 +79,12 @@ Both sides intersect their sets before a session starts. Consequences:
 
 - A text-only network declares `audio: false`; a call is refused with
   "peer declares no live audio" and no media port is created.
-- Meshenger declares `trickleIce: false` and `chat: false`, so the
-  caller gathers candidates into the SDP and never promises chat.
+- Meshenger declares `trickleIce: false` and `chat: true` (spoken +
+  textual since Mesh-Voice `c53146c`), so the caller gathers candidates
+  into the SDP and may send chat.
+- Capabilities are read from the **answer** as well as the offer: a
+  callee-only endpoint (Mesh-Voice) answers with its own `card` and
+  `caps`, and the caller narrows the session before accepting audio.
 - Video is only offered when `videoSend` on our side meets
   `videoReceive` on theirs.
 
@@ -124,9 +130,11 @@ crosstalk, so audio, chat and replies cannot bleed between peers.
   live audio continues; only signalling pauses. Chat is queued.
 - Relay back: sessions return to `connected` and queued chat is sent
   once (no duplicate replays).
-- Peer drops: session goes `reconnecting` for the rejoin window
-  (default 45 s). A re-announce inside the window resumes the same
-  session; after it the session is closed and media is released.
+- Peer drops: session goes `reconnecting` for the rejoin window.
+  It is 60 s, the same as Mesh-Voice's `RESUME_WINDOW_S`, so both sides
+  recover or give up on one schedule. A re-announce inside the window
+  resumes the same session; after it the session is closed and media is
+  released.
 - Duplicate answers (an endpoint on two relays answers twice) are
   ignored after the first, matching the shipped caller fix.
 
