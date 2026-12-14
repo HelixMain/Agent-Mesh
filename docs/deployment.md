@@ -37,17 +37,21 @@ Environment used: Node `v24.19.0`, npm from the same install, Linux.
 ```bash
 $ cd business/repos/Agent-Mesh
 $ npm ci
+added 100 packages, and audited 101 packages in 3s
 found 0 vulnerabilities
-# npm prints an allow-scripts notice for esbuild's postinstall; the
-# existing esbuild binary is used and the build succeeds (verified below).
+# npm 11 prints an allow-scripts notice for esbuild's postinstall (the
+# script is not run). The platform binary from the optional dependency
+# is still used and `npm run build` succeeds (verified in a fresh
+# export with no node_modules and no dist).
 
 $ npm run lint      # tsc --noEmit
-$ npx vitest run    # 16 files, 92 tests passed
+$ npx vitest run    # 21 files, 141 tests passed
 $ npm run build     # vite build -> dist/, ~2 s
 ```
 
-Observed result: `npm ci` completed in ~3.2 s from the local npm cache
-with 0 vulnerabilities, then lint exit 0, tests 92/92, build exit 0.
+Observed result: in a fresh temporary export of HEAD, `npm ci` completed
+in ~3 s from the local npm cache with 0 vulnerabilities, then lint exit 0,
+tests 141/141, build exit 0.
 
 Production hosting:
 
@@ -56,6 +60,49 @@ npm ci
 npm run build
 # serve dist/ over HTTPS (camera/microphone require a secure context)
 ```
+
+## §14 verification: clean install, upgrade, failure recovery
+
+`scripts/deployment-verify.sh` makes the first two checks repeatable:
+
+```bash
+bash scripts/deployment-verify.sh
+# optional: PREV=<commit> to pick another upgrade base (default ae7153d,
+# the last Bino-synced commit); KEEP=1 to keep the temporary directory.
+```
+
+It exports HEAD's tracked files to a fresh directory (no `node_modules`,
+no `dist`), runs `npm ci`, lint, tests and build exactly as documented
+above, then clones the repo and proves a pull-then-install upgrade from
+`PREV` to HEAD with tests on both sides. It prints every step's exit code
+and exits non-zero if any step fails.
+
+Last run (2026-12-14, HEAD after the §14 test/script commit):
+clean install `npm ci` 0, lint 0, tests 141/141 exit 0, build 0; upgrade
+`ae7153d` tests 122/122, then HEAD install 0 and tests 141/141 exit 0;
+`RESULT: PASS`. The script prints each step's test counts from its log.
+
+Failure recovery is covered by `tests/mesh-failure-recovery.test.ts`:
+
+- **Relay unreachable at startup.** `NostrRelay` reports `connected: false`
+  to status listeners, `sendSignal()` returns `false` (never a fake
+  success), and the socket retries with the documented 2 s backoff
+  (capped at 30 s). When the relay accepts the connection, status flips
+  to `true` and a signal is sent. See `src/services/nostr.ts` (`connect`,
+  `_doConnect`, `onStatusChange`).
+- **Expired or tampered Card Genesis.** `MeshRoom` refuses before the
+  media factory is called, with distinct reasons (`card expired`,
+  `card fingerprint does not match its body`), and accepts a freshly
+  issued valid card on the next offer. See `src/services/mesh/room.ts`
+  (`handleInboundOffer`) and `src/services/mesh/card.ts`
+  (`verifyCardGenesis`).
+
+Known limit, stated rather than hidden: a failed discovery announce is
+retried on the next 60 s tick (`src/services/discovery.ts`, `publish`)
+but has no named status of its own, so the UI shows no peers rather than
+"announce failed". This is a silent retry, not a silent success, and is
+not wired into the shipped UI.
+
 
 ## Build/runtime requirements
 
