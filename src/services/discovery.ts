@@ -16,8 +16,8 @@
  *    and clears the list.
  */
 
-import { finalizeEvent, getEventHash, getPublicKey, verifyEvent } from 'nostr-tools';
-import { hexToBytes } from './nostr';
+import { finalizeEvent, getPublicKey } from 'nostr-tools';
+import { hexToBytes, verifySignedEvent } from './nostr';
 import type { NearbyPeer } from '../types';
 
 export const DISCOVERY_KIND = 22242;
@@ -115,14 +115,10 @@ export function validateAnnouncementEvent(
   if (!Array.isArray(tags) || !tags.some((t) => Array.isArray(t) && t[0] === 'd' && t[1] === DISCOVERY_TAG)) return null;
 
   // The id must be the hash of the event contents, and the signature
-  // must verify over that id, before we trust any field. (verifyEvent
-  // alone only checks the signature against the claimed id.)
-  try {
-    if (getEventHash(e as never).toLowerCase() !== (e.id as string).toLowerCase()) return null;
-    if (!verifyEvent(e as never)) return null;
-  } catch {
-    return null;
-  }
+  // must verify over that id, before we trust any field.
+  // verifySignedEvent recomputes the hash and checks the Schnorr
+  // signature directly (not via nostr-tools' object-cached result).
+  if (!verifySignedEvent(e)) return null;
 
   let payload: unknown;
   try {

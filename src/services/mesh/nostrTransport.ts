@@ -12,12 +12,17 @@
 
 import { getPublicKey } from 'nostr-tools';
 import {
-  assertValidSignedEvent,
+  BoundedSeenEventIds,
+  NostrEventRefusal,
   buildAuthEvent,
   buildSignalEvent,
   decryptSignalEvent,
+  emptyRefusalCounters,
   hexToBytes,
+  verifyIncomingSignalEvent,
   DEFAULT_RELAY,
+  type NostrEventRefusalRecord,
+  type NostrRefusalCode,
   type SignedEventLike,
 } from '../nostr';
 import { buildNip17SignalEvent } from './nip17';
@@ -41,6 +46,9 @@ export class NostrMeshTransport implements MeshTransport {
   private authEventId: string | null = null;
   private answeredChallenges = new Set<string>();
   private readonly ourPk: string;
+  private readonly seenEventIds = new BoundedSeenEventIds();
+  private readonly refusalCounters = emptyRefusalCounters();
+  private refusalHandlers: Array<(r: NostrEventRefusalRecord) => void> = [];
 
   constructor(
     privateKeyHex: string,
@@ -73,6 +81,22 @@ export class NostrMeshTransport implements MeshTransport {
   onSignal(cb: (s: InboundMeshSignal) => void): () => void {
     this.signalHandlers.push(cb);
     return () => { this.signalHandlers = this.signalHandlers.filter((h) => h !== cb); };
+  }
+
+  /** Named refusals for incoming events that failed verification. */
+  onEventRefusal(cb: (r: NostrEventRefusalRecord) => void): () => void {
+    this.refusalHandlers.push(cb);
+    return () => { this.refusalHandlers = this.refusalHandlers.filter((h) => h !== cb); };
+  }
+
+  getRefusalCounters(): Readonly<Record<NostrRefusalCode, number>> {
+    return { ...this.refusalCounters };
+  }
+
+  private noteRefusal(record: NostrEventRefusalRecord): void {
+    this.refusalCounters[record.code]++;
+    console.warn('[MeshTransport] signal refused:', record.code, record.reason);
+    this.refusalHandlers.forEach((h) => h(record));
   }
 
   onStatus(cb: (connected: boolean) => void): () => void {
@@ -148,16 +172,28 @@ export class NostrMeshTransport implements MeshTransport {
   }
 
   private handleEvent(raw: unknown): void {
-    const event = raw as SignedEventLike;
-    if (!event || event.kind !== 1059) return;
+    // Verification gate BEFORE any room, ring or media path can see
+    // the signal: kind, id hash, Schnorr signature, replay. A
+    // refusal is named and counted and surfaces no sender.
+    const verdict = verifyIncomingSignalEvent(raw, this.seenEventIds);
+    if (!verdict.ok) {
+      this.noteRefusal({ code: verdict.code, reason: verdict.reason, eventId: verdict.eventId });
+      return;
+    }
     try {
-      assertValidSignedEvent(event, 1059);
-      const decoded = decryptSignalEvent(event, this.sk);
+      const decoded = decryptSignalEvent(verdict.event, this.sk);
       const payload = JSON.parse(decoded.plaintext) as MeshSignalPayload;
-      if (!payload || typeof payload.call_id !== 'string' || !payload.type) return;
+      if (!payload || typeof payload.call_id !== 'string' || !payload.type) {
+        this.noteRefusal({ code: 'nostr_malformed_event', reason: 'signal payload is malformed', eventId: verdict.event.id });
+        return;
+      }
       this.signalHandlers.forEach((h) => h({ signal: payload, senderPk: decoded.senderPk }));
-    } catch {
-      /* unverified or undecryptable: drop silently, never surface a sender */
+    } catch (err) {
+      if (err instanceof NostrEventRefusal) {
+        this.noteRefusal({ code: err.code, reason: err.message, eventId: verdict.event.id });
+      } else {
+        this.noteRefusal({ code: 'nostr_malformed_event', reason: err instanceof Error ? err.message : 'signal decrypt failed', eventId: verdict.event.id });
+      }
     }
   }
 

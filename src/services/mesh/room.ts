@@ -69,7 +69,7 @@ export type MeshRoomEvent =
   | { type: 'chat'; session: MeshSessionInfo; direction: MeshDirection; text: string }
   | { type: 'chat-queued'; session: MeshSessionInfo; text: string }
   | { type: 'refused'; peerPk: string; callId?: string; reason: string }
-  | { type: 'crosstalk-blocked'; callId: string; senderPk: string }
+  | { type: 'crosstalk-blocked'; callId: string; senderPk: string; code: 'nostr_author_mismatch' }
   | { type: 'transport'; connected: boolean };
 
 export interface MeshMediaFactoryArgs {
@@ -703,7 +703,9 @@ export class MeshRoom {
   }
 
   private crosstalkBlocked(callId: string, senderPk: string): void {
+    // The event is correctly signed, but its author is not the peer
+    // this live call belongs to: refuse it by name, no side effect.
     this.counters.crosstalkBlocked++;
-    this.emit({ type: 'crosstalk-blocked', callId, senderPk });
+    this.emit({ type: 'crosstalk-blocked', callId, senderPk, code: 'nostr_author_mismatch' });
   }
 }

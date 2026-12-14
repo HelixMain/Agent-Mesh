@@ -18,13 +18,13 @@
  *     kind:22242 event (relay + challenge tags) on the same socket.
  */
 
+import { schnorr } from '@noble/curves/secp256k1.js';
 import type { MeshCardGenesis } from './mesh/types';
 import {
   generateSecretKey,
   getPublicKey,
   finalizeEvent,
   getEventHash,
-  verifyEvent,
   nip44,
 } from 'nostr-tools';
 
@@ -65,6 +65,15 @@ export function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
+/** Decode an even-length hex string (already shape-checked by callers). */
+function hexDecode(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
 export function bytesToHex(b: Uint8Array): string {
   return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('');
 }
@@ -96,27 +105,124 @@ function isHexLen(s: unknown, len: number): boolean {
 }
 
 /**
+ * Named refusal codes for incoming signalling events (MASTER S13,
+ * Nostr half). Every inbound event is checked against this list
+ * BEFORE decryption consumers, room state, ringing or media see it.
+ */
+export type NostrRefusalCode =
+  | 'nostr_missing_signature'
+  | 'nostr_bad_id'
+  | 'nostr_bad_signature'
+  | 'nostr_unknown_kind'
+  | 'nostr_malformed_event'
+  | 'nostr_replay'
+  | 'nostr_author_mismatch';
+
+export interface NostrEventRefusalRecord {
+  code: NostrRefusalCode;
+  reason: string;
+  eventId?: string;
+}
+
+/** Thrown by assertValidSignedEvent; carries the refusal code. */
+export class NostrEventRefusal extends Error {
+  readonly code: NostrRefusalCode;
+  constructor(code: NostrRefusalCode, reason: string) {
+    super(reason);
+    this.name = 'NostrEventRefusal';
+    this.code = code;
+  }
+}
+
+/**
+ * Bounded set of already-accepted event ids, for replay refusal.
+ * Entries expire after ttlMs and the oldest are evicted past
+ * maxEntries, so a flood cannot grow memory without limit. In
+ * memory only: it does not survive a restart or reload, and it is
+ * per transport instance (per tab/connection), not shared.
+ */
+export interface SeenEventIdsOptions {
+  maxEntries?: number;
+  ttlMs?: number;
+  now?: () => number;
+}
+
+export class BoundedSeenEventIds {
+  private readonly seen = new Map<string, number>(); // id -> expiry (epoch ms)
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly nowFn: () => number;
+  constructor(opts: SeenEventIdsOptions = {}) {
+    const max = opts.maxEntries ?? 4096;
+    this.maxEntries = Number.isFinite(max) && max > 0 ? Math.min(Math.floor(max), 100000) : 4096;
+    const ttl = opts.ttlMs ?? 15 * 60_000;
+    this.ttlMs = Number.isFinite(ttl) && ttl > 0 ? ttl : 15 * 60_000;
+    this.nowFn = opts.now ?? Date.now;
+  }
+  /** True when the id was already recorded (a replay). Records it otherwise. */
+  checkAndRecord(id: string): boolean {
+    const key = id.toLowerCase();
+    const now = this.nowFn();
+    this.prune(now);
+    if (this.seen.has(key)) return true;
+    this.seen.set(key, now + this.ttlMs);
+    while (this.seen.size > this.maxEntries) {
+      const oldest = this.seen.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.seen.delete(oldest);
+    }
+    return false;
+  }
+  has(id: string): boolean {
+    this.prune(this.nowFn());
+    return this.seen.has(id.toLowerCase());
+  }
+  size(): number {
+    this.prune(this.nowFn());
+    return this.seen.size;
+  }
+  private prune(now: number): void {
+    for (const [id, expiry] of this.seen) {
+      if (expiry <= now) this.seen.delete(id);
+    }
+  }
+}
+
+/**
  * Verify that an event's id matches its hash and its signature is
- * valid for its claimed pubkey. Throws on any failure; callers that
- * prefer a boolean should use verifySignedEvent.
+ * valid for its claimed pubkey. Throws a NostrEventRefusal (with a
+ * named code) on any failure; callers that prefer a boolean should
+ * use verifySignedEvent.
  */
 export function assertValidSignedEvent(event: SignedEventLike, expectedKind?: number): void {
-  if (!event || typeof event !== 'object') throw new Error('event is not an object');
+  if (!event || typeof event !== 'object') throw new NostrEventRefusal('nostr_malformed_event', 'event is not an object');
   if (expectedKind !== undefined && event.kind !== expectedKind) {
-    throw new Error(`unexpected event kind ${event.kind}, expected ${expectedKind}`);
+    throw new NostrEventRefusal('nostr_unknown_kind', `unexpected event kind ${event.kind}, expected ${expectedKind}`);
   }
-  if (!isHexLen(event.id, 64)) throw new Error('event id is not 64 hex chars');
-  if (!isHexLen(event.pubkey, 64)) throw new Error('event pubkey is not 64 hex chars');
-  if (!isHexLen(event.sig, 128)) throw new Error('event sig is not 128 hex chars');
+  if (!isHexLen(event.id, 64)) throw new NostrEventRefusal('nostr_bad_id', 'event id is not 64 hex chars');
+  if (!isHexLen(event.pubkey, 64)) throw new NostrEventRefusal('nostr_malformed_event', 'event pubkey is not 64 hex chars');
+  if (!isHexLen(event.sig, 128)) throw new NostrEventRefusal('nostr_missing_signature', 'event sig is not 128 hex chars');
   if (typeof event.created_at !== 'number' || !Number.isFinite(event.created_at)) {
-    throw new Error('event created_at is not a number');
+    throw new NostrEventRefusal('nostr_malformed_event', 'event created_at is not a number');
   }
   if (!Array.isArray(event.tags) || !event.tags.every(t => Array.isArray(t) && t.every(x => typeof x === 'string'))) {
-    throw new Error('event tags are malformed');
+    throw new NostrEventRefusal('nostr_malformed_event', 'event tags are malformed');
   }
-  if (typeof event.content !== 'string') throw new Error('event content is not a string');
-  if (getEventHash(event) !== event.id.toLowerCase()) throw new Error('event id hash mismatch');
-  if (!verifyEvent(event)) throw new Error('invalid event signature');
+  if (typeof event.content !== 'string') throw new NostrEventRefusal('nostr_malformed_event', 'event content is not a string');
+  if (getEventHash(event) !== event.id.toLowerCase()) throw new NostrEventRefusal('nostr_bad_id', 'event id hash mismatch');
+  // Verify the Schnorr signature directly. nostr-tools' verifyEvent
+  // caches a `verified` symbol on the event object (set true by
+  // finalizeEvent), and a spread copy of a locally built event
+  // inherits it: a forged signature on such a copy would pass.
+  // Relay-parsed JSON has no symbol, but the gate must not depend on
+  // how the object was produced.
+  let signatureOk = false;
+  try {
+    signatureOk = schnorr.verify(hexDecode(event.sig), hexToBytes(event.id), hexToBytes(event.pubkey));
+  } catch {
+    signatureOk = false;
+  }
+  if (!signatureOk) throw new NostrEventRefusal('nostr_bad_signature', 'invalid event signature');
 }
 
 export function verifySignedEvent(event: unknown, expectedKind?: number): boolean {
@@ -126,6 +232,65 @@ export function verifySignedEvent(event: unknown, expectedKind?: number): boolea
   } catch {
     return false;
   }
+}
+
+export type IncomingSignalEventVerdict =
+  | { ok: true; event: SignedEventLike }
+  | { ok: false; code: NostrRefusalCode; reason: string; eventId?: string };
+
+/**
+ * The pre-effect gate for an incoming call-signal event: kind is a
+ * known signalling kind, id matches the serialized event, the
+ * Schnorr signature verifies against the author pubkey, the author
+ * matches the expected peer when one is named, and the id has not
+ * been seen before. The seen-set is recorded only after every other
+ * check passes, so a forged first copy cannot poison a later genuine
+ * event with the same id. Note the author check here is the OUTER
+ * event pubkey; for 3-layer wraps the authoritative sender is the
+ * inner seal signer, which decryptSignalEvent verifies and the room
+ * then matches against the expected peer.
+ */
+export function verifyIncomingSignalEvent(
+  event: unknown,
+  seen?: BoundedSeenEventIds,
+  opts: { expectedKinds?: number[]; expectedAuthorPk?: string } = {},
+): IncomingSignalEventVerdict {
+  const expectedKinds = opts.expectedKinds ?? [1059];
+  const eventId = (event as SignedEventLike | null)?.id;
+  try {
+    const e = event as SignedEventLike;
+    if (!e || typeof e !== 'object') {
+      throw new NostrEventRefusal('nostr_malformed_event', 'event is not an object');
+    }
+    if (typeof e.kind !== 'number' || !expectedKinds.includes(e.kind)) {
+      throw new NostrEventRefusal('nostr_unknown_kind', `unexpected event kind ${String(e.kind)}`);
+    }
+    assertValidSignedEvent(e, e.kind);
+    if (opts.expectedAuthorPk && e.pubkey.toLowerCase() !== opts.expectedAuthorPk.toLowerCase()) {
+      throw new NostrEventRefusal('nostr_author_mismatch', 'event author does not match the expected peer');
+    }
+    if (seen && seen.checkAndRecord(e.id)) {
+      throw new NostrEventRefusal('nostr_replay', 'event id already seen (replay)');
+    }
+    return { ok: true, event: e };
+  } catch (err) {
+    if (err instanceof NostrEventRefusal) {
+      return { ok: false, code: err.code, reason: err.message, eventId: typeof eventId === 'string' ? eventId : undefined };
+    }
+    return { ok: false, code: 'nostr_malformed_event', reason: err instanceof Error ? err.message : 'malformed event', eventId: typeof eventId === 'string' ? eventId : undefined };
+  }
+}
+
+export function emptyRefusalCounters(): Record<NostrRefusalCode, number> {
+  return {
+    nostr_missing_signature: 0,
+    nostr_bad_id: 0,
+    nostr_bad_signature: 0,
+    nostr_unknown_kind: 0,
+    nostr_malformed_event: 0,
+    nostr_replay: 0,
+    nostr_author_mismatch: 0,
+  };
 }
 
 /** NIP-42 authentication event kind. */
@@ -224,6 +389,9 @@ export class NostrRelay {
   private authenticated = false;
   private authEventId: string | null = null;
   private answeredChallenges = new Map<string, number>(); // challenge -> expiry (epoch ms)
+  private readonly seenEventIds = new BoundedSeenEventIds();
+  private readonly refusalCounters = emptyRefusalCounters();
+  private refusalHandlers: Array<(r: NostrEventRefusalRecord) => void> = [];
 
   constructor(
     private readonly url: string,
@@ -255,6 +423,22 @@ export class NostrRelay {
   onSignal(cb: (s: IncomingSignal) => void): () => void {
     this.signalHandlers.push(cb);
     return () => { this.signalHandlers = this.signalHandlers.filter(h => h !== cb); };
+  }
+
+  /** Named refusals for incoming events that failed verification. */
+  onEventRefusal(cb: (r: NostrEventRefusalRecord) => void): () => void {
+    this.refusalHandlers.push(cb);
+    return () => { this.refusalHandlers = this.refusalHandlers.filter(h => h !== cb); };
+  }
+
+  getRefusalCounters(): Readonly<Record<NostrRefusalCode, number>> {
+    return { ...this.refusalCounters };
+  }
+
+  private noteRefusal(record: NostrEventRefusalRecord): void {
+    this.refusalCounters[record.code]++;
+    console.warn('[NostrRelay] signal refused:', record.code, record.reason);
+    this.refusalHandlers.forEach(h => h(record));
   }
 
   onStatusChange(cb: (connected: boolean) => void): () => void {
@@ -347,16 +531,29 @@ export class NostrRelay {
   }
 
   private _handleEvent(event: Record<string, unknown>): void {
-    if (event.kind !== 1059) return;
+    // Verification gate BEFORE decrypt consumers or any signal
+    // handler: kind, id hash, Schnorr signature, replay. A refusal
+    // here has no side effect beyond the named counter.
+    const verdict = verifyIncomingSignalEvent(event, this.seenEventIds);
+    if (!verdict.ok) {
+      this.noteRefusal({ code: verdict.code, reason: verdict.reason, eventId: verdict.eventId });
+      return;
+    }
     try {
-      const { plaintext, senderPk } = decryptSignalEvent(
-        event as unknown as SignedEventLike,
-        this.ourSk,
-      );
+      const { plaintext, senderPk } = decryptSignalEvent(verdict.event, this.ourSk);
       const signal = JSON.parse(plaintext) as SignalPayload;
-      if (!signal?.type || !signal?.call_id) return;
+      if (!signal?.type || !signal?.call_id) {
+        this.noteRefusal({ code: 'nostr_malformed_event', reason: 'signal payload is malformed', eventId: verdict.event.id });
+        return;
+      }
       this.signalHandlers.forEach(h => h({ signal, senderPk }));
-    } catch {}
+    } catch (err) {
+      if (err instanceof NostrEventRefusal) {
+        this.noteRefusal({ code: err.code, reason: err.message, eventId: verdict.event.id });
+      } else {
+        this.noteRefusal({ code: 'nostr_malformed_event', reason: err instanceof Error ? err.message : 'signal decrypt failed', eventId: verdict.event.id });
+      }
+    }
   }
 
   sendSignal(recipientPk: PubKeyHex, signal: SignalPayload): boolean {

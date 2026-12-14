@@ -171,3 +171,57 @@ signal is dropped without ending the live session.
 Tests: `tests/signalling-limits.test.ts` (8 tests: allowed control,
 offer flood, other-peer isolation, malformed abuse, window expiry,
 bounded tracked keys, config resolution, on both doors).
+
+## Incoming Nostr event verification (MASTER §13, Nostr half)
+
+Every incoming call-signal event passes one gate
+(`verifyIncomingSignalEvent` in `src/services/nostr.ts`) before any
+decryption consumer, room state, ring or media action, on both
+doors: the legacy `NostrRelay._handleEvent` and the mesh
+`NostrMeshTransport.handleEvent`. The gate checks, in order: the
+kind is a known signalling kind (1059); the event id matches the
+recomputed NIP-01 hash of the serialized event; the Schnorr
+signature verifies against the author pubkey; the author matches an
+expected peer when one is named (outer pubkey at this layer); and
+the event id has not been seen before, recorded in a bounded
+seen-set only after every other check passes (so a forged first
+copy cannot poison the genuine event). For 3-layer wraps the inner
+kind:13 seal is verified the same way inside `decryptSignalEvent`,
+and the room refuses a correctly signed signal whose author is not
+the peer of the live call (`nostr_author_mismatch`,
+`crosstalk-blocked`).
+
+Refusals are named and counted per transport
+(`getRefusalCounters()`, also emitted via `onEventRefusal`):
+`nostr_missing_signature`, `nostr_bad_id`, `nostr_bad_signature`,
+`nostr_unknown_kind`, `nostr_malformed_event`, `nostr_replay`,
+`nostr_author_mismatch`. A refusal has no side effect beyond the
+counter: no signal handler runs, no session, no media.
+
+Finding fixed by this slice: the signature check previously went
+through nostr-tools `verifyEvent`, which caches a `verified` symbol
+on the event object (set true by `finalizeEvent`); a spread copy of
+a locally built event inherits that symbol, so a forged signature
+on such a copy passed. Relay-delivered JSON has no symbol, but the
+gate now verifies the Schnorr signature directly with
+`@noble/curves` and does not depend on how the object was produced.
+Discovery announcements use the same direct check
+(`verifySignedEvent` in `validateAnnouncementEvent`).
+
+Honest limits: the seen-set is in memory per transport instance
+(one tab/connection), bounded at 4096 ids with a 15 minute TTL, and
+does not survive restart or reload, so a replay after a restart is
+only caught by the downstream duplicate guards (duplicate answers,
+per-call state). Two genuinely distinct signals with identical
+content from the same sender in the same second share an event id
+and the second counts as a replay. Relays may already reject
+unsigned events, but that is not relied on: the shipped default
+relays are public and the check runs here regardless. This verifies
+event authenticity, not relay honesty about delivery or ordering.
+
+Tests: `tests/nostr-event-verification.test.ts` (14 tests: valid
+control, forged signature, tampered content, missing signature,
+unknown kind, replay, seen-set poisoning resistance, author
+mismatch, bounded/expiring seen-set, and forged/tampered/valid/
+replayed offers through the real transport into a room with no
+session or media on refusal, plus the legacy relay path).
