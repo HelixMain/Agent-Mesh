@@ -156,6 +156,17 @@ export class MemoryCardPinStore implements CardPinStore {
   remove(peerPk: string): void {
     this.pins.delete(peerPk.toLowerCase());
   }
+
+  /** Every pin (backup export). */
+  all(): CardPin[] {
+    return [...this.pins.values()].map((p) => ({ ...p }));
+  }
+
+  /** Replace the whole pin set (verified backup restore only). */
+  replaceAll(pins: CardPin[]): void {
+    this.pins.clear();
+    for (const pin of pins) this.pins.set(pin.peerPk.toLowerCase(), { ...pin });
+  }
 }
 
 interface KeyValueStorage {
@@ -199,6 +210,18 @@ export class LocalStorageCardPinStore implements CardPinStore {
   remove(peerPk: string): void {
     const all = this.readAll();
     delete all[peerPk.toLowerCase()];
+    this.storage.setItem(this.key, JSON.stringify(all));
+  }
+
+  /** Every pin (backup export). */
+  all(): CardPin[] {
+    return Object.values(this.readAll());
+  }
+
+  /** Replace the whole pin set (verified backup restore only). */
+  replaceAll(pins: CardPin[]): void {
+    const all: Record<string, CardPin> = {};
+    for (const pin of pins) all[pin.peerPk.toLowerCase()] = pin;
     this.storage.setItem(this.key, JSON.stringify(all));
   }
 }

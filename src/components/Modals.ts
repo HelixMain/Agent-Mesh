@@ -572,15 +572,19 @@ export function showSettingsModal(settings: AppSettings, onUpdated: () => void):
     }
   });
 
-  // Export Backup
+  // Export Backup (signed peer-state archive: contacts + pins only, no keys)
   content.querySelector('#btn-backup-export')?.addEventListener('click', () => {
-    const json = storage.exportBackup();
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `meshenger-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
+    try {
+      const json = storage.exportBackup();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `meshenger-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Backup export failed');
+    }
   });
 
   // Import Backup
@@ -592,7 +596,14 @@ export function showSettingsModal(settings: AppSettings, onUpdated: () => void):
       const reader = new FileReader();
       reader.onload = (re) => {
         const text = re.target?.result as string;
-        const res = storage.importBackup(text);
+        let res = storage.importBackup(text);
+        if (!res.success && res.code === 'backup_target_not_empty') {
+          // Explicit user decision: only the user can authorise replacing
+          // the contacts/pins already on this device.
+          if (confirm('Contacts or pins already exist on this device. Restore anyway and replace them with the backup?')) {
+            res = storage.importBackup(text, { overwrite: true });
+          }
+        }
         if (res.success) {
           alert('Backup restored successfully!');
           onUpdated();

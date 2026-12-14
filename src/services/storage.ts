@@ -2,6 +2,11 @@ import { Contact, CallEvent, AppSettings } from '../types';
 import { generateIdentityKeyPairSync, derivePublicKey } from './crypto';
 import { DEFAULT_RELAY, FALLBACK_RELAYS } from './nostr';
 import { LocalStorageCardPinStore, type CardPin, type PinRead } from './mesh/pins';
+import {
+  createPeerStateArchive,
+  verifyPeerStateArchive,
+  type ArchiveRefusalCode,
+} from './peerStateArchive';
 import { DEFAULT_SIGNALLING_LIMITS, resolveSignallingLimits } from './mesh/signallingLimits';
 
 const CONTACTS_STORAGE_KEY = 'meshenger_contacts_v1';
@@ -292,27 +297,59 @@ class StorageService {
     localStorage.removeItem(EVENTS_STORAGE_KEY);
   }
 
+  /**
+   * Signed peer-state archive (contacts incl. block list + card pins).
+   * Settings, events and every key are excluded by construction:
+   * the archive builder allowlists fields, and the signing key
+   * itself never enters the file. See peerStateArchive.ts.
+   */
   exportBackup(): string {
-    return JSON.stringify({
-      version: 1,
-      appName: 'Agent-Mesh',
-      exportedAt: new Date().toISOString(),
-      settings: this.getSettings(),
-      contacts: this.getContacts(),
-      events: this.getEvents(),
-    }, null, 2);
+    const signingKey = this.getSettings().privateKey;
+    return createPeerStateArchive(
+      { contacts: this.getContacts(), pins: this.pinStore().all() },
+      signingKey,
+    );
   }
 
-  importBackup(jsonString: string): { success: boolean; message: string } {
+  /** Raw durable counts without triggering lazy seeding. */
+  private durableCounts(): { contacts: number; pins: number } {
+    let contacts = 0;
     try {
-      const data = JSON.parse(jsonString);
-      if (data.settings) this.saveSettings(data.settings);
-      if (Array.isArray(data.contacts)) this.saveContacts(data.contacts);
-      if (Array.isArray(data.events)) this.saveEvents(data.events);
-      return { success: true, message: 'Backup restored successfully' };
-    } catch (err: any) {
-      return { success: false, message: err?.message || 'Invalid backup JSON' };
+      const raw = localStorage.getItem(CONTACTS_STORAGE_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed)) contacts = parsed.length;
+    } catch { contacts = 0; }
+    return { contacts, pins: this.pinStore().all().length };
+  }
+
+  /**
+   * Restore a signed archive. Version, signature and every record
+   * shape are verified before anything is written; a non-empty
+   * target refuses unless the caller passes explicit overwrite.
+   */
+  importBackup(
+    jsonString: string,
+    opts: { overwrite?: boolean } = {},
+  ): { success: boolean; message: string; code?: ArchiveRefusalCode } {
+    const verdict = verifyPeerStateArchive(jsonString);
+    if (!verdict.ok) {
+      return { success: false, code: verdict.code, message: `${verdict.code}: ${verdict.reason}` };
     }
+    const counts = this.durableCounts();
+    if ((counts.contacts > 0 || counts.pins > 0) && !opts.overwrite) {
+      return {
+        success: false,
+        code: 'backup_target_not_empty',
+        message: 'backup_target_not_empty: contacts or pins already exist; restore refused without explicit overwrite',
+      };
+    }
+    try {
+      this.saveContacts(verdict.snapshot.contacts);
+      this.pinStore().replaceAll(verdict.snapshot.pins);
+    } catch (err) {
+      return { success: false, message: err instanceof Error ? err.message : 'restore write failed' };
+    }
+    return { success: true, message: 'Backup restored successfully' };
   }
 }
 
