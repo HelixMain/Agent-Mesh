@@ -130,6 +130,10 @@ crosstalk, so audio, chat and replies cannot bleed between peers.
   live audio continues; only signalling pauses. Chat is queued.
 - Relay back: sessions return to `connected` and queued chat is sent
   once (no duplicate replays).
+- Admission and pins: `admitPeer` refuses a blocked or unknown peer at
+  the top of signal handling, and `pinStore` refuses a card that changed
+  since it was pinned (absence pins on the answer, a store fault is
+  counted). See `docs/peer-trust.md`.
 - Peer drops: session goes `reconnecting` for the rejoin window.
   It is 60 s, the same as Mesh-Voice's `RESUME_WINDOW_S`, so both sides
   recover or give up on one schedule. A re-announce inside the window

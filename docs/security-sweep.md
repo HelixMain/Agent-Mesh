@@ -90,7 +90,9 @@ the upgraded tools: `npm run lint` exit 0, `npm test` 66/66 passed,
 
 1. **Unknown verified senders cannot ring.** The shipped path now drops
    any offer whose sender is not a stored contact (`callManager.ts`,
-   offer branch) before ringing or media.
+   offer branch) before ringing or media. The same policy is one function
+   (`src/services/mesh/admission.ts`) and the mesh room applies it before
+   its media factory; `docs/peer-trust.md`.
 2. **Blocking acts on the live call.** `storage.onContactsChange` notifies
    the call manager; blocking or deleting the peer ends the current call
    immediately instead of waiting for the next offer.
@@ -119,6 +121,9 @@ Remaining notes, stated not hidden:
    Mesh-Voice peer that declares `videoSend: false` may still receive our
    video if the user enables the camera. The adapter/room path does
    negotiate this. Tracked as a follow-up.
-3. Pinning is optional: a contact without `cardFingerprint` trusts the
-   first valid card it sees (TOFU). Pinning happens only when a card is
-   attached through discovery/QR, which is not wired into the UI yet.
+3. Pinning is now automatic, not optional: the first card that proves a
+   peer on a completed answer is pinned per peer identity (fingerprint
+   plus SID/CARD acting hash when the card carries one), a later card
+   that changed is refused with a field-specific `pin_mismatch` reason,
+   and re-pinning is explicit (`storage.repinContactCard`). A pin store
+   fault allows the call but is counted. See `docs/peer-trust.md`.
