@@ -1,6 +1,7 @@
 import { Contact, CallEvent, AppSettings } from '../types';
 import { generateIdentityKeyPairSync, derivePublicKey } from './crypto';
 import { DEFAULT_RELAY, FALLBACK_RELAYS } from './nostr';
+import { LocalStorageCardPinStore, type CardPin, type PinRead } from './mesh/pins';
 
 const CONTACTS_STORAGE_KEY = 'meshenger_contacts_v1';
 const EVENTS_STORAGE_KEY = 'meshenger_events_v1';
@@ -145,6 +146,70 @@ class StorageService {
     const { privateKey, ...persisted } = settings;
     if (privateKey) writeSessionPrivateKey(privateKey);
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(persisted));
+  }
+
+  // ── peer card pins ──────────────────────────────────────────────────
+  // Pins live in the app's existing peer state (localStorage), keyed by
+  // peer identity. A contact's legacy `cardFingerprint` is still read as
+  // a fingerprint-only pin, and is cleared on an explicit re-pin.
+
+  private pinStore(): LocalStorageCardPinStore {
+    return new LocalStorageCardPinStore(localStorage);
+  }
+
+  /** Read the pin for a peer: pinned, absent (first contact) or unreachable. */
+  getPeerPin(peerPk: string): PinRead {
+    try {
+      const pin = this.pinStore().get(peerPk);
+      if (pin) return { state: 'pinned', pin };
+      const contact = this.getContacts().find(
+        (c) => c.publicKey.toLowerCase() === peerPk.toLowerCase()
+      );
+      if (contact?.cardFingerprint) {
+        // Legacy fingerprint pin from an earlier import: enforce it, with
+        // no SID/CARD reference recorded.
+        return {
+          state: 'pinned',
+          pin: {
+            peerPk: peerPk.toLowerCase(),
+            fingerprint: contact.cardFingerprint.toLowerCase(),
+            keyBinding: contact.publicKey.toLowerCase(),
+            protocol: 'agent-mesh-native',
+            curve: 'secp256k1',
+            pinnedAt: 0,
+          },
+        };
+      }
+      return { state: 'absent' };
+    } catch (err) {
+      return {
+        state: 'unreachable',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /** Store a pin after a call's answer has succeeded. */
+  savePeerPin(pin: CardPin): boolean {
+    try {
+      this.pinStore().set(pin);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Explicit re-pin: forget the pinned card so the next call re-pins it. */
+  repinContactCard(peerPk: string): void {
+    try {
+      this.pinStore().remove(peerPk);
+    } catch { /* unreachable store: nothing to clear */ }
+    const contacts = this.getContacts();
+    const contact = contacts.find((c) => c.publicKey.toLowerCase() === peerPk.toLowerCase());
+    if (contact?.cardFingerprint) {
+      delete contact.cardFingerprint;
+      this.saveContacts(contacts);
+    }
   }
 
   getContacts(): Contact[] {

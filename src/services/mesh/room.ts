@@ -25,6 +25,16 @@ import type {
 } from './types';
 import { intersectCapabilities, supportsLiveAudio } from './types';
 import { verifyCardGenesis } from './card';
+import { admitPeer, admissionReason, type PeerAdmission } from './admission';
+import {
+  checkPin,
+  pinFromCard,
+  readPin,
+  writePin,
+  PIN_MISMATCH_CODE,
+  type CardPin,
+  type CardPinStore,
+} from './pins';
 
 export type PeerSessionState =
   | 'dialing'
@@ -79,6 +89,15 @@ export interface MeshRoomOptions {
   peerRejoinWindowMs?: number;
   now?: () => number;
   maxSessions?: number;
+  /**
+   * Who may reach this endpoint: `allowed`, `blocked` or `unknown`.
+   * Checked before the credential, before the media factory and before a
+   * session enters `ringing`. Default admits everyone (library default);
+   * the shipped app passes its contact list.
+   */
+  admitPeer?: (peerPk: string) => PeerAdmission;
+  /** Persistent card pins; a mismatch is refused, absence is pinned on answer. */
+  pinStore?: CardPinStore;
 }
 
 interface Session {
@@ -89,6 +108,8 @@ interface Session {
   pendingChat: string[];
   rejoinTimer: ReturnType<typeof setTimeout> | null;
   unsub: Array<() => void>;
+  /** Card to pin once this session's answer has succeeded. */
+  pin?: CardPin;
 }
 
 /**
@@ -118,6 +139,8 @@ export class MeshRoom {
   private readonly rejoinWindowMs: number;
   private readonly now: () => number;
   private readonly maxSessions: number;
+  private admit: (peerPk: string) => PeerAdmission;
+  private pinStore?: CardPinStore;
 
   private readonly sessionsByCall = new Map<string, Session>();
   private readonly sessionByPeer = new Map<string, Session>();
@@ -131,6 +154,9 @@ export class MeshRoom {
     duplicateAnswersIgnored: 0,
     crosstalkBlocked: 0,
     refused: 0,
+    admissionRefused: 0,
+    pinMismatch: 0,
+    pinUnreachable: 0,
   };
 
   constructor(opts: MeshRoomOptions) {
@@ -141,6 +167,31 @@ export class MeshRoom {
     this.rejoinWindowMs = opts.peerRejoinWindowMs ?? DEFAULT_REJOIN_WINDOW_MS;
     this.now = opts.now ?? Date.now;
     this.maxSessions = opts.maxSessions ?? 8;
+    this.admit = opts.admitPeer ?? (() => 'allowed');
+    this.pinStore = opts.pinStore;
+  }
+
+  /** Swap the admission policy (e.g. after the contact list changed). */
+  setAdmission(policy: (peerPk: string) => PeerAdmission): void {
+    this.admit = policy;
+  }
+
+  setPinStore(store: CardPinStore | undefined): void {
+    this.pinStore = store;
+  }
+
+  /**
+   * Re-apply admission to live sessions: a peer blocked or removed while
+   * a call is up is dropped now, not on the next offer.
+   */
+  applyAdmission(): void {
+    for (const session of [...this.sessionsByCall.values()]) {
+      if (this.admit(session.info.peerPk) === 'allowed') continue;
+      this.refuse(session.info.peerPk, session.info.callId, admissionReason(
+        this.admit(session.info.peerPk) as Exclude<PeerAdmission, 'allowed'>,
+      ));
+      this.endSession(session.info.callId, { notifyPeer: false, state: 'ended' });
+    }
   }
 
   // ── lifecycle ───────────────────────────────────────────────────────
@@ -358,6 +409,19 @@ export class MeshRoom {
     const sender = senderPk.toLowerCase();
     const existing = this.sessionsByCall.get(signal.call_id);
 
+    // Admission is decided before anything else: a blocked or unknown
+    // peer cannot ring, cannot renegotiate, and cannot keep a live call.
+    const admission = this.admit(sender);
+    if (admission !== 'allowed') {
+      this.counters.admissionRefused++;
+      if (signal.type === 'offer') {
+        this.refuse(sender, signal.call_id, admissionReason(admission));
+      } else if (existing) {
+        this.endSession(signal.call_id, { notifyPeer: false, state: 'ended' });
+      }
+      return;
+    }
+
     if (signal.type === 'offer') {
       if (existing) {
         if (existing.info.peerPk !== sender) {
@@ -400,6 +464,18 @@ export class MeshRoom {
         this.endSession(signal.call_id, { notifyPeer: false, state: 'ended' });
         return;
       }
+      const answerPin = readPin(this.pinStore, sender);
+      if (answerPin.state === 'pinned') {
+        const verdict = checkPin(answerPin.pin, signal.card!);
+        if (verdict.status === 'mismatch') {
+          this.counters.pinMismatch++;
+          this.refuse(sender, signal.call_id, `${PIN_MISMATCH_CODE}: ${verdict.reason}`);
+          this.endSession(signal.call_id, { notifyPeer: false, state: 'ended' });
+          return;
+        }
+      } else if (answerPin.state === 'unreachable') {
+        this.counters.pinUnreachable++;
+      }
       if (signal.caps) {
         const negotiated = intersectCapabilities(existing.info.capabilities, signal.caps);
         existing.info.capabilities = negotiated;
@@ -412,6 +488,8 @@ export class MeshRoom {
       existing.answered = true;
       this.counters.answersActedOn++;
       await existing.media.acceptAnswer(signal.sdp);
+      // First successful answer pins the callee's card for this peer.
+      writePin(this.pinStore, pinFromCard(signal.card!, sender, this.now()));
       this.setSessionState(existing, existing.mediaConnected ? 'connected' : 'connecting');
       return;
     }
@@ -454,6 +532,18 @@ export class MeshRoom {
       this.refuse(sender, signal.call_id, auth.reason ?? 'peer card rejected');
       return;
     }
+    const pinRead = readPin(this.pinStore, sender);
+    if (pinRead.state === 'pinned') {
+      const verdict = checkPin(pinRead.pin, signal.card!);
+      if (verdict.status === 'mismatch') {
+        this.counters.pinMismatch++;
+        this.refuse(sender, signal.call_id, `${PIN_MISMATCH_CODE}: ${verdict.reason}`);
+        return;
+      }
+    } else if (pinRead.state === 'unreachable') {
+      this.counters.pinUnreachable++;
+    }
+
     const declared = signal.caps ?? this.peers.get(sender)?.capabilities;
     if (!declared) {
       this.refuse(sender, signal.call_id, 'peer declared no capabilities');
@@ -492,6 +582,7 @@ export class MeshRoom {
       pendingChat: [],
       rejoinTimer: null,
       unsub: [],
+      pin: pinFromCard(signal.card!, sender, this.now()),
     };
     this.track(session);
 
@@ -505,6 +596,8 @@ export class MeshRoom {
   private async answerOffer(session: Session, sdp: string): Promise<void> {
     const answer = await session.media.acceptOfferAndAnswer(sdp);
     this.adapter.answer(this.peerFor(session), session.info.callId, answer, { card: this.selfCard });
+    // The answer went out: this call is answered, so pin the caller's card.
+    if (session.pin) writePin(this.pinStore, session.pin);
     this.setSessionState(session, session.mediaConnected ? 'connected' : 'connecting');
   }
 

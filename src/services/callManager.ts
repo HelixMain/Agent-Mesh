@@ -2,7 +2,9 @@ import { Contact, ActiveCallState, CallStats, InCallChatMessage, CallEvent } fro
 import { audioSynth } from './audioSynthesizer';
 import { storage } from './storage';
 import { NostrRelay, hexToBytes, SignalPayload, DEFAULT_RELAY, sendToRelays, isAnswerExpected } from './nostr';
-import { buildSelfCard, verifyLegacyPeerCard } from './legacyCard';
+import { buildSelfCard, verifyLegacyCredential } from './legacyCard';
+import { admitPeer, admissionReason } from './mesh/admission';
+import type { CardPin } from './mesh/pins';
 
 export type CallStateListener = (state: ActiveCallState, contact: Contact | null) => void;
 export type StatsListener = (stats: CallStats) => void;
@@ -15,6 +17,14 @@ const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
+
+export interface SecurityCounters {
+  admissionRefused: number;
+  credentialRefused: number;
+  pinMismatch: number;
+  pinUnreachable: number;
+  pinsWritten: number;
+}
 
 function randomHex(n = 16): string {
   const b = new Uint8Array(n);
@@ -48,6 +58,16 @@ class CallManager {
   private activeCallId: string | null = null;
   private pendingCallerPk: string | null = null;
   private pendingOfferSdp: string | null = null;
+  /** Card to pin once this call's answer succeeds (offer- or answer-borne). */
+  private pendingPeerPin: CardPin | null = null;
+  /** Inbound refusals and pin faults, visible to tests and diagnostics. */
+  private securityCounters: SecurityCounters = {
+    admissionRefused: 0,
+    credentialRefused: 0,
+    pinMismatch: 0,
+    pinUnreachable: 0,
+    pinsWritten: 0,
+  };
   private isSimulated = false;
 
   // ── listeners ──────────────────────────────────────────────────────────
@@ -139,6 +159,9 @@ class CallManager {
   onRelayStatus(cb: RelayStatusListener): () => void {
     this.relayStatusListeners.add(cb);
     return () => this.relayStatusListeners.delete(cb);
+  }
+  getSecurityCounters(): Readonly<SecurityCounters> {
+    return { ...this.securityCounters };
   }
   getRelayUrl(): string { return this.currentRelayUrl; }
   isRelayConnected(): boolean { return this.relay?.isConnected ?? false; }
@@ -330,18 +353,38 @@ class CallManager {
       //  1. only a known contact may ring (an unknown verified signer
       //     cannot cold-call the shipped path),
       //  2. a blocked contact can never ring,
-      //  3. the offer must carry a Card Genesis that verifies for this
-      //     sender (and the pinned fingerprint when one exists).
+      //  3. the credential must verify for this sender (Card Genesis,
+      //     or a named refusal when none exists),
+      //  4. a card that changed since it was pinned is refused, while an
+      //     absent pin (first contact) is allowed and pinned on answer.
       const contacts = storage.getContacts();
-      const known = contacts.find(c =>
-        c.publicKey.toLowerCase() === senderPk.toLowerCase()
-      );
-      if (!known || known.blocked) return;
-      const auth = verifyLegacyPeerCard(signal.card, senderPk, known.cardFingerprint);
-      if (!auth.ok) {
-        console.warn('[CallManager] offer refused:', auth.reason);
+      const admission = admitPeer(contacts, senderPk);
+      if (admission !== 'allowed') {
+        this.securityCounters.admissionRefused++;
+        console.warn('[CallManager] offer refused:', admissionReason(admission));
+        this.pendingPeerPin = null;
         return;
       }
+      const known = contacts.find(c =>
+        c.publicKey.toLowerCase() === senderPk.toLowerCase()
+      )!;
+      const auth = verifyLegacyCredential(
+        { card: signal.card, identityBinding: signal.identity_binding },
+        senderPk,
+        { pinnedFingerprint: known.cardFingerprint, pin: storage.getPeerPin(senderPk) },
+      );
+      if (!auth.ok) {
+        this.securityCounters.credentialRefused++;
+        if (auth.code === 'pin_mismatch') this.securityCounters.pinMismatch++;
+        console.warn('[CallManager] offer refused:', auth.code, auth.reason);
+        this.pendingPeerPin = null;
+        return;
+      }
+      if (auth.pinUnreachable) {
+        this.securityCounters.pinUnreachable++;
+        console.warn('[CallManager] pin store unreachable; call allowed, not pinned');
+      }
+      this.pendingPeerPin = auth.pin ?? null;
 
       // Mid-call renegotiation (e.g. voice -> video upgrade): same
       // call_id, same peer identity, already-connected peer
@@ -388,18 +431,32 @@ class CallManager {
       // once per relay; later copies arrive in stable state).
       if (!isAnswerExpected(this.pc.signalingState)) return;
       // The callee must prove the same identity as the contact we called.
-      const answerAuth = verifyLegacyPeerCard(
-        signal.card,
+      const answerAuth = verifyLegacyCredential(
+        { card: signal.card, identityBinding: signal.identity_binding },
         senderPk,
-        this.currentContact?.cardFingerprint,
+        {
+          pinnedFingerprint: this.currentContact?.cardFingerprint,
+          pin: storage.getPeerPin(senderPk),
+        },
       );
       if (!answerAuth.ok) {
-        console.warn('[CallManager] answer refused:', answerAuth.reason);
+        this.securityCounters.credentialRefused++;
+        if (answerAuth.code === 'pin_mismatch') this.securityCounters.pinMismatch++;
+        console.warn('[CallManager] answer refused:', answerAuth.code, answerAuth.reason);
         return;
+      }
+      if (answerAuth.pinUnreachable) {
+        this.securityCounters.pinUnreachable++;
+        console.warn('[CallManager] pin store unreachable; call allowed, not pinned');
       }
       this.pc.setRemoteDescription(
         new RTCSessionDescription({ type: 'answer', sdp: signal.sdp })
-      ).catch(err => console.warn('[CallManager] setRemoteDescription(answer):', err));
+      ).then(() => {
+        // First successful answer pins the callee's card for this peer.
+        if (answerAuth.pin && storage.savePeerPin(answerAuth.pin)) {
+          this.securityCounters.pinsWritten++;
+        }
+      }).catch(err => console.warn('[CallManager] setRemoteDescription(answer):', err));
       return;
     }
 
@@ -594,6 +651,12 @@ class CallManager {
           sdp: answer.sdp!,
           card: answerCard,
         });
+        // The answer went out: this call is answered, so pin the card the
+        // caller offered (the first successful answer for this peer).
+        if (this.pendingPeerPin) {
+          if (storage.savePeerPin(this.pendingPeerPin)) this.securityCounters.pinsWritten++;
+          this.pendingPeerPin = null;
+        }
       }
 
       // Connected state fires from pc.ontrack when remote tracks arrive
@@ -620,6 +683,9 @@ class CallManager {
   }
 
   private _finishCall(eventTypeOverride?: CallEvent['type']): void {
+    // A pin candidate belongs to one call; a declined or ended call must
+    // not leave one behind for the next answer to store.
+    this.pendingPeerPin = null;
     const duration = this.getCallDuration();
     const contact = this.currentContact;
     const incoming = this.isIncoming;

@@ -39,6 +39,8 @@ export interface SignalPayload {
   reason?: string;
   /** Signed Card Genesis; the legacy shipped path refuses offers without one. */
   card?: MeshCardGenesis;
+  /** Optional `helix.agent-identity-binding/1` record (refused today: see legacyCard). */
+  identity_binding?: unknown;
 }
 
 export interface IncomingSignal {
