@@ -1,7 +1,7 @@
 import { Contact, ActiveCallState, CallStats, InCallChatMessage, CallEvent } from '../types';
 import { audioSynth } from './audioSynthesizer';
 import { storage } from './storage';
-import { NostrRelay, hexToBytes, SignalPayload, DEFAULT_RELAY, sendToRelays } from './nostr';
+import { NostrRelay, hexToBytes, SignalPayload, DEFAULT_RELAY, sendToRelays, isAnswerExpected } from './nostr';
 
 export type CallStateListener = (state: ActiveCallState, contact: Contact | null) => void;
 export type StatsListener = (stats: CallStats) => void;
@@ -356,6 +356,10 @@ class CallManager {
     if (signal.call_id !== this.activeCallId || this.isSimulated) return;
 
     if (signal.type === 'answer' && this.pc && signal.sdp) {
+      // Exactly one answer per offer: ignore duplicates (an endpoint
+      // reachable on several relays may answer our fanned-out offer
+      // once per relay; later copies arrive in stable state).
+      if (!isAnswerExpected(this.pc.signalingState)) return;
       this.pc.setRemoteDescription(
         new RTCSessionDescription({ type: 'answer', sdp: signal.sdp })
       ).catch(err => console.warn('[CallManager] setRemoteDescription(answer):', err));

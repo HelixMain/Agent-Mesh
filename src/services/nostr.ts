@@ -64,6 +64,17 @@ export function bytesToHex(b: Uint8Array): string {
   return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * True only while a locally created offer is awaiting its answer.
+ * Exactly one answer per offer may be acted on: a duplicate answer
+ * (e.g. an endpoint subscribed on two relays answers our fanned-out
+ * offer once per relay) arrives in `stable` state and must be
+ * ignored, not fed to setRemoteDescription.
+ */
+export function isAnswerExpected(signalingState: string): boolean {
+  return signalingState === 'have-local-offer';
+}
+
 /** Structural shape of a signed Nostr event as received from a relay. */
 export interface SignedEventLike {
   id: string;

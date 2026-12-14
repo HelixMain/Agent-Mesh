@@ -92,6 +92,7 @@ export async function runSmoke(cfg) {
   if (!chrome) throw new Error('no Chrome/Chromium found (set CHROME_BIN)');
   const { server, url } = await serveDist(distDir);
   let browser;
+  let page;
   try {
     browser = await puppeteer.launch({
       executablePath: chrome, headless: true,
@@ -99,7 +100,7 @@ export async function runSmoke(cfg) {
     });
     const create = browser.createBrowserContext || browser.createIncognitoContext;
     const context = await create.call(browser);
-    const page = await context.newPage();
+    page = await context.newPage();
     const mySk = generateSecretKey();
     const mePk = getPublicKey(mySk);
     const seedContacts = cfg.direct ? [{
@@ -232,6 +233,12 @@ export async function runSmoke(cfg) {
     results.verdict = pass ? 'PASS' : 'FAIL';
     results.note = 'Chat is sent over the in-call data channel; remote receipt is endpoint-side. Fake Chrome camera/mic only.';
     return results;
+  } catch (e) {
+    try { results.warns = await page.evaluate(() => window.__warns || []); } catch {}
+    try { results.errors = await page.evaluate(() => window.__errors || []); } catch {}
+    try { results.statusText = await page.evaluate(() => (document.querySelector('#call-status-text') || {}).textContent || ''); } catch {}
+    e.results = results;
+    throw e;
   } finally {
     if (browser) await browser.close().catch(() => {});
     server.close();
@@ -253,6 +260,7 @@ if (isMain) {
     console.log('VERDICT ' + results.verdict);
     process.exit(results.verdict === 'PASS' ? 0 : 1);
   } catch (e) {
+    if (e && e.results) console.log('SUMMARY_JSON ' + JSON.stringify(e.results));
     console.log('VERDICT FAIL error: ' + String(e && e.stack ? e.stack : e).slice(0, 1000));
     process.exit(1);
   }

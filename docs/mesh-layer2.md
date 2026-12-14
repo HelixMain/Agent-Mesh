@@ -38,9 +38,27 @@ sent before and after the camera toggle, and voice-to-video
 escalation was answered in-call — outbound video `framesSent` rose
 44 to 84 (observed via `RTCPeerConnection.getStats`), call duration
 advanced, headers/identity unchanged. Hangup ended cleanly (status
-"Call Ended", remote audio track `ended`, no page errors). One
-harmless warning: mesh-voice sends a duplicate initial answer,
-which the client rejects in stable state and logs.
+"Call Ended", remote audio track `ended`, no page errors).
+
+Duplicate-answer warning — root cause proven by A/B: our caller
+fans the offer out to its primary relay plus every other contact
+relay (`callManager.ts` startCall → `sendToRelays`), so an endpoint
+subscribed on both relays (mesh-voice on primal+nos.lol) receives
+the same `call_id` twice and answers each receipt; the second
+answer arrives in `stable` state. The test harness emits no
+answers (clicks/file serving only). Single-relay direct smoke:
+`warns: []`; both-relays discovery smoke: the stable-state warning
+every run. Fix shipped: the answer branch now acts on exactly one
+answer (`isAnswerExpected` guard in `nostr.ts`, applied only in
+`have-local-offer`; regression test
+`tests/duplicate-answer.test.ts`, and Chrome's post-offer
+signalingState verified as `have-local-offer`). Note mesh-voice
+could also dedupe by `call_id` on its side (routed via Bino).
+Live re-confirmation of warn-elimination is pending: the currently
+running mesh-voice instance announces `f171f528...` fresh but ends
+calls without connecting (smoke times out at audio-connected with
+empty warns/errors) — endpoint-side state after its restarts;
+rerun `npm run smoke:layer2` once it answers offers again.
 
 Caveats: fake Chrome camera/mic; aiortc-side answer carries
 candidates in SDP (no trickle-out); mesh-voice drains inbound video
