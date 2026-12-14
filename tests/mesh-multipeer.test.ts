@@ -8,8 +8,9 @@ import {
   type FakeDevice,
 } from './helpers/fakeMesh';
 
-// Multi-peer room: three peers, one agent endpoint, one room.
-// Audio, chat and replies must route strictly per peer.
+// Multi-peer room: four peers (Mesh-Voice holds 4 concurrent sessions),
+// one agent endpoint, one room. Audio, chat and replies route strictly
+// per peer.
 
 function makeAgentRoom(hub: FakeHub) {
   const agent = makeFakeDevice(hub, 'Agent');
@@ -46,6 +47,8 @@ async function connectPeer(
     type: 'answer',
     call_id: callId!,
     sdp: 'peer-answer-sdp',
+    card: peer.card,
+    caps: peer.capabilities,
   });
   await tick(1);
   const port = ports.find((p) => p.callId === callId);
@@ -55,21 +58,21 @@ async function connectPeer(
   return { callId: callId!, port: port! };
 }
 
-describe('mesh room with 3+ peers', () => {
-  it('connects three peers at once and routes each audio track to its own peer', async () => {
+describe('mesh room with 4 peers', () => {
+  it('connects four peers at once and routes each audio track to its own peer', async () => {
     const hub = new FakeHub();
     const { agent, room, ports, events } = makeAgentRoom(hub);
-    const peers = [makeFakeDevice(hub, 'P1'), makeFakeDevice(hub, 'P2'), makeFakeDevice(hub, 'P3')];
+    const peers = ['P1', 'P2', 'P3', 'P4'].map((n) => makeFakeDevice(hub, n));
 
     const calls = [];
     for (const peer of peers) calls.push(await connectPeer(hub, room, ports, peer));
 
-    expect(room.getSessions()).toHaveLength(3);
+    expect(room.getSessions()).toHaveLength(4);
     expect(room.getSessions().every((s) => s.state === 'connected')).toBe(true);
-    expect(ports).toHaveLength(3);
+    expect(ports).toHaveLength(4);
 
     const audioEvents = events.filter((e) => e.type === 'audio');
-    expect(audioEvents).toHaveLength(3);
+    expect(audioEvents).toHaveLength(4);
     for (let i = 0; i < peers.length; i++) {
       const ev = audioEvents.find((e) => e.type === 'audio' && e.session.callId === calls[i].callId);
       expect(ev && 'session' in ev ? ev.session.peerPk : null).toBe(peers[i].publicKey);
@@ -79,7 +82,7 @@ describe('mesh room with 3+ peers', () => {
   it('routes replies back to the right peer and keeps chat per session', async () => {
     const hub = new FakeHub();
     const { agent, room, ports, events } = makeAgentRoom(hub);
-    const peers = [makeFakeDevice(hub, 'P1'), makeFakeDevice(hub, 'P2'), makeFakeDevice(hub, 'P3')];
+    const peers = ['P1', 'P2', 'P3', 'P4'].map((n) => makeFakeDevice(hub, n));
     const calls = [];
     for (const peer of peers) calls.push(await connectPeer(hub, room, ports, peer));
 
@@ -106,7 +109,7 @@ describe('mesh room with 3+ peers', () => {
     await tick(1);
 
     const inbound = events.filter((e) => e.type === 'chat' && e.direction === 'in');
-    expect(inbound).toHaveLength(3);
+    expect(inbound).toHaveLength(4);
     for (let i = 0; i < peers.length; i++) {
       const ev = inbound.find((e) => e.type === 'chat' && e.session.callId === calls[i].callId);
       expect(ev && 'text' in ev ? ev.text : null).toBe(`from-${i}`);
@@ -139,7 +142,7 @@ describe('mesh room with 3+ peers', () => {
   it('hanging up one peer leaves the other sessions untouched', async () => {
     const hub = new FakeHub();
     const { room, ports } = makeAgentRoom(hub);
-    const peers = [makeFakeDevice(hub, 'P1'), makeFakeDevice(hub, 'P2'), makeFakeDevice(hub, 'P3')];
+    const peers = ['P1', 'P2', 'P3', 'P4'].map((n) => makeFakeDevice(hub, n));
     const calls = [];
     for (const peer of peers) calls.push(await connectPeer(hub, room, ports, peer));
 
@@ -148,7 +151,7 @@ describe('mesh room with 3+ peers', () => {
 
     expect(room.getSession(calls[1].callId)).toBeNull();
     expect(room.getSessions().map((s) => s.callId).sort())
-      .toEqual([calls[0].callId, calls[2].callId].sort());
+      .toEqual([calls[0].callId, calls[2].callId, calls[3].callId].sort());
     expect(ports.find((p) => p.callId === calls[1].callId)?.closed).toBe(true);
     expect(ports.find((p) => p.callId === calls[0].callId)?.closed).toBe(false);
   });

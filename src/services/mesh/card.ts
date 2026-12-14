@@ -124,6 +124,9 @@ export function buildCardGenesis(input: CardGenesisInput, signer: CardSigner): M
       protocol: b.protocol,
       public_key: b.public_key.toLowerCase(),
       proof: b.proof.toLowerCase(),
+      ...(b.sid_id !== undefined ? { sid_id: b.sid_id } : {}),
+      ...(b.card_id !== undefined ? { card_id: b.card_id } : {}),
+      ...(b.acting_hash !== undefined ? { acting_hash: b.acting_hash } : {}),
     })),
   };
   const fingerprint = digestOf(body);
@@ -137,6 +140,28 @@ export function buildCardGenesis(input: CardGenesisInput, signer: CardSigner): M
  * The Nostr secret is supplied from outside; it is never derived from
  * the Ed25519 seed (no cross-curve derivation).
  */
+export interface CardIdentityRef {
+  sidId: string;
+  cardId?: string;
+  actingHash: string;
+}
+
+const SID_ID_RE = /^sid_[a-z0-9][a-z0-9-]{0,91}$/;
+const CARD_ID_RE = /^dna_[A-Za-z0-9._-]{1,92}$/;
+
+/** Validate a SID/CARD reference the same way mesh-voice does. */
+export function validateIdentityRef(ref: CardIdentityRef): CardIdentityRef {
+  if (typeof ref.sidId !== 'string' || !SID_ID_RE.test(ref.sidId)) {
+    throw new Error('sid_id missing or malformed');
+  }
+  const cardId = ref.cardId ?? '';
+  if (cardId && !CARD_ID_RE.test(cardId)) throw new Error('card_id malformed');
+  if (typeof ref.actingHash !== 'string' || !HEX64.test(ref.actingHash.toLowerCase())) {
+    throw new Error('acting_hash must be a 64-hex digest');
+  }
+  return { sidId: ref.sidId, ...(cardId ? { cardId } : {}), actingHash: ref.actingHash.toLowerCase() };
+}
+
 export function buildBoundCardGenesis(input: {
   ed25519SecretKey: Uint8Array;
   nostrPublicKey: string;
@@ -145,6 +170,8 @@ export function buildBoundCardGenesis(input: {
   relays?: string[];
   expiry: number;
   issuedAt?: number;
+  /** Optional signed SID/CARD character reference inside the binding. */
+  identityRef?: CardIdentityRef;
 }): MeshCardGenesis {
   const signer = ed25519Signer(input.ed25519SecretKey);
   const protocol = input.protocol ?? 'meshenger-compat';
@@ -153,7 +180,12 @@ export function buildBoundCardGenesis(input: {
   if (nostrPk === signer.publicKey) {
     throw new Error('cross-curve confusion: same bytes used for Ed25519 and secp256k1');
   }
-  const proof = signer.sign(fromHex(digestOf(bindingStatement(signer.publicKey, 'secp256k1', nostrPk, protocol))));
+  const ref = input.identityRef ? validateIdentityRef(input.identityRef) : null;
+  // Byte-compatible with mesh-voice's binding_proof (card_genesis.py):
+  // Ed25519 signature over the SHA-256 digest of the canonical statement.
+  const proof = signer.sign(
+    fromHex(digestOf(bindingStatement(signer.publicKey, 'secp256k1', nostrPk, protocol))),
+  );
   return buildCardGenesis({
     curve: 'ed25519',
     identity: signer.publicKey,
@@ -162,7 +194,13 @@ export function buildBoundCardGenesis(input: {
     relays: input.relays,
     issuedAt: input.issuedAt,
     expiry: input.expiry,
-    bindings: [{ curve: 'secp256k1', protocol, public_key: nostrPk, proof }],
+    bindings: [{
+      curve: 'secp256k1',
+      protocol,
+      public_key: nostrPk,
+      proof,
+      ...(ref ? { sid_id: ref.sidId, card_id: ref.cardId ?? '', acting_hash: ref.actingHash } : {}),
+    }],
   }, signer);
 }
 
@@ -210,11 +248,21 @@ function verifyBinding(
     return 'bad binding public key';
   }
   if (typeof binding.proof !== 'string') return 'binding proof missing';
+  // Optional SID/CARD fields must be well formed when present. They are
+  // inside the body, so the fingerprint covers them either way.
+  if (binding.sid_id !== undefined && !SID_ID_RE.test(binding.sid_id)) return 'bad binding sid_id';
+  if (binding.card_id !== undefined && binding.card_id !== '' && !CARD_ID_RE.test(binding.card_id)) {
+    return 'bad binding card_id';
+  }
+  if (binding.acting_hash !== undefined && !HEX64.test(binding.acting_hash)) {
+    return 'bad binding acting_hash';
+  }
+  // Binding proofs are an Ed25519-issuer feature (the Meshenger door):
+  // signature over the SHA-256 digest of the canonical statement.
+  if (issuerCurve !== 'ed25519') return 'binding proofs require an Ed25519 issuer';
   const digest = fromHex(digestOf(bindingStatement(identity, binding.curve, binding.public_key, binding.protocol)));
   try {
-    const ok = issuerCurve === 'ed25519'
-      ? ed25519.verify(fromHex(binding.proof), digest, fromHex(identity))
-      : schnorr.verify(fromHex(binding.proof), digest, fromHex(identity));
+    const ok = ed25519.verify(fromHex(binding.proof), digest, fromHex(identity));
     return ok ? null : 'binding proof does not verify';
   } catch {
     return 'binding proof does not verify';

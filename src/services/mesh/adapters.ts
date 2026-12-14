@@ -2,7 +2,9 @@
  * Two implementations of the shared mesh adapter (WAVE 1, 7B):
  * Agent-Mesh native (1-layer kind:1059, trickle ICE, data-channel
  * chat) and Meshenger compatible (Ed25519-issued Card Genesis,
- * 3-layer NIP-17 outbound, SDP-carried candidates, no chat).
+ * 1-layer kind:1059 outbound to match Mesh-Voice, SDP-carried
+ * candidates, spoken+text chat). 3-layer NIP-17 remains readable
+ * inbound on both doors.
  *
  * Both share one signalling core. The only protocol differences are
  * the outbound wrap and the declared capabilities, so a door can
@@ -53,8 +55,13 @@ abstract class BaseMeshAdapter implements MeshAdapter {
     });
   }
 
+  /**
+   * Mesh-Voice's Meshenger door sends and accepts 1-layer kind:1059 on
+   * the wire, so outbound is plain (1-layer) on both doors. Inbound
+   * still accepts 3-layer NIP-17 gift wraps from older peers.
+   */
   protected wrap(): 'plain' | 'nip17' {
-    return this.protocol === 'meshenger-compat' ? 'nip17' : 'plain';
+    return 'plain';
   }
 
   offer(peer: MeshPeer, callId: string, sdp: string, proof?: { card?: MeshCardGenesis }): boolean {
@@ -67,11 +74,15 @@ abstract class BaseMeshAdapter implements MeshAdapter {
     }, { wrap: this.wrap() });
   }
 
-  answer(peer: MeshPeer, callId: string, sdp: string): boolean {
+  answer(peer: MeshPeer, callId: string, sdp: string, proof?: { card?: MeshCardGenesis }): boolean {
+    // The callee's card rides on the answer: Mesh-Voice is callee-only,
+    // and a caller must authenticate it before accepting audio.
     return this.transport.send(peer.publicKey, {
       type: 'answer',
       call_id: callId,
       sdp,
+      card: proof?.card,
+      caps: this.capabilities,
     }, { wrap: this.wrap() });
   }
 

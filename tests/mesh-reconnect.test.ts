@@ -34,7 +34,10 @@ async function liveCall(ctx: ReturnType<typeof setup>) {
   const { hub, peer, room, ports, agent } = ctx;
   const callId = await room.startCall(peer.peer);
   expect(callId).toBeTruthy();
-  peer.transport.send(agent.publicKey, { type: 'answer', call_id: callId!, sdp: 'sdp' });
+  peer.transport.send(agent.publicKey, {
+    type: 'answer', call_id: callId!, sdp: 'sdp',
+    card: peer.card, caps: peer.capabilities,
+  });
   await tick(1);
   const port = ports.find((p) => p.callId === callId)!;
   port.simulateRemoteTracks('audio');
@@ -110,7 +113,10 @@ describe('degraded network and reconnect', () => {
     const ctx = setup();
     const callId = await ctx.room.startCall(ctx.peer.peer);
     expect(callId).toBeTruthy();
-    const answer = { type: 'answer' as const, call_id: callId!, sdp: 'sdp' };
+    const answer = {
+      type: 'answer' as const, call_id: callId!, sdp: 'sdp',
+      card: ctx.peer.card, caps: ctx.peer.capabilities,
+    };
 
     ctx.peer.transport.send(ctx.agent.publicKey, answer);
     ctx.peer.transport.send(ctx.agent.publicKey, answer);

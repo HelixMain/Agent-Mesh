@@ -43,7 +43,10 @@ async function connectPeer(
   const { hub, agent, room, ports } = ctx;
   const callId = await room.startCall(peer.peer);
   expect(callId).toBeTruthy();
-  peer.transport.send(agent.publicKey, { type: 'answer', call_id: callId!, sdp: `answer:${peer.name}` });
+  peer.transport.send(agent.publicKey, {
+    type: 'answer', call_id: callId!, sdp: `answer:${peer.name}`,
+    card: peer.card, caps: peer.capabilities,
+  });
   await tick(1);
   const port = ports.find((p) => p.callId === callId)!;
   const track = port.simulateRemoteTracks('audio');

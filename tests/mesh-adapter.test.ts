@@ -21,17 +21,19 @@ describe('shared mesh adapter', () => {
     expect(delivery.payload.caps?.trickleIce).toBe(true);
   });
 
-  it('Meshenger door sends 3-layer NIP-17 wraps and refuses chat/trickle it cannot do', () => {
+  it('Meshenger door sends 1-layer wire signals, chat allowed, no trickle', () => {
     const hub = new FakeHub();
     const a = makeMeshengerDevice(hub, 'S');
     const b = makeMeshengerDevice(hub, 'MV');
     a.transport.connect();
 
     expect(a.adapter.answer(b.peer, 'call-2', 'answer-sdp')).toBe(true);
-    expect(hub.signalsTo(b.publicKey)[0].wrap).toBe('nip17');
+    expect(hub.signalsTo(b.publicKey)[0].wrap).toBe('plain');
 
-    expect(a.adapter.sendChat(b.peer, 'call-2', 'hello')).toBe(false);
+    expect(a.adapter.sendChat(b.peer, 'call-2', 'hello')).toBe(true);
     expect(a.adapter.sendCandidate(b.peer, 'call-2', { candidate: 'c' })).toBe(false);
+    expect(a.adapter.capabilities.chat).toBe(true);
+    expect(a.adapter.capabilities.trickleIce).toBe(false);
   });
 
   it('every adapter verifies the peer card before treating a sender as authenticated', () => {

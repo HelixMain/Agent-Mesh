@@ -91,6 +91,12 @@ interface Session {
   unsub: Array<() => void>;
 }
 
+/**
+ * Peer rejoin window. 60 s matches Mesh-Voice's RESUME_WINDOW_S so both
+ * sides of a call recover (or give up) on the same schedule.
+ */
+export const DEFAULT_REJOIN_WINDOW_MS = 60_000;
+
 function randomCallId(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -132,7 +138,7 @@ export class MeshRoom {
     this.createMedia = opts.createMedia;
     this.selfCard = opts.selfCard;
     this.autoAnswer = opts.autoAnswer ?? true;
-    this.rejoinWindowMs = opts.peerRejoinWindowMs ?? 45_000;
+    this.rejoinWindowMs = opts.peerRejoinWindowMs ?? DEFAULT_REJOIN_WINDOW_MS;
     this.now = opts.now ?? Date.now;
     this.maxSessions = opts.maxSessions ?? 8;
   }
@@ -361,7 +367,7 @@ export class MeshRoom {
         // Mid-call renegotiation (voice -> video) on the same session.
         if (signal.sdp && existing.mediaConnected) {
           const answer = await existing.media.acceptOfferAndAnswer(signal.sdp);
-          this.adapter.answer(this.peerFor(existing), signal.call_id, answer);
+          this.adapter.answer(this.peerFor(existing), signal.call_id, answer, { card: this.selfCard });
         }
         return;
       }
@@ -379,6 +385,29 @@ export class MeshRoom {
       if (existing.answered || !signal.sdp) {
         this.counters.duplicateAnswersIgnored++;
         return;
+      }
+      // The callee's Card Genesis rides on the answer (Mesh-Voice is
+      // callee-only). Authenticate it before accepting audio, and take
+      // the callee's declared capabilities from the answer.
+      const auth = verifyCardGenesis(signal.card, {
+        senderPk: sender,
+        protocol: this.adapter.protocol,
+        expectedFingerprint: this.peers.get(sender)?.card?.fingerprint
+          ?? existing.info.cardFingerprint,
+      });
+      if (!auth.ok) {
+        this.refuse(sender, signal.call_id, auth.reason ?? 'callee card rejected');
+        this.endSession(signal.call_id, { notifyPeer: false, state: 'ended' });
+        return;
+      }
+      if (signal.caps) {
+        const negotiated = intersectCapabilities(existing.info.capabilities, signal.caps);
+        existing.info.capabilities = negotiated;
+        if (!negotiated.audio) {
+          this.refuse(sender, signal.call_id, 'callee answer declares no live audio');
+          this.endSession(signal.call_id, { notifyPeer: false, state: 'ended' });
+          return;
+        }
       }
       existing.answered = true;
       this.counters.answersActedOn++;
@@ -475,7 +504,7 @@ export class MeshRoom {
 
   private async answerOffer(session: Session, sdp: string): Promise<void> {
     const answer = await session.media.acceptOfferAndAnswer(sdp);
-    this.adapter.answer(this.peerFor(session), session.info.callId, answer);
+    this.adapter.answer(this.peerFor(session), session.info.callId, answer, { card: this.selfCard });
     this.setSessionState(session, session.mediaConnected ? 'connected' : 'connecting');
   }
 

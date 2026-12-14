@@ -69,7 +69,10 @@ describe('§15 acceptance: discovery -> call -> audio -> chat -> hangup', () => 
     expect(offer.payload.card?.fingerprint).toBe(agent.card.fingerprint);
     mark('call', `offer sent with Card Genesis fp=${agent.card.fingerprint.slice(0, 12)}…`);
 
-    caller.transport.send(agent.publicKey, { type: 'answer', call_id: callId!, sdp: 'answer-sdp' });
+    caller.transport.send(agent.publicKey, {
+      type: 'answer', call_id: callId!, sdp: 'answer-sdp',
+      card: caller.card, caps: caller.capabilities,
+    });
     await tick(1);
     const port = ports.find((p) => p.callId === callId)!;
     expect(port).toBeTruthy();

@@ -150,10 +150,65 @@ describe('Card Genesis (Meshenger / Mesh-Voice door)', () => {
     })).toThrow(/cross-curve/);
   });
 
-  it('declares no chat and no trickle ICE on the Meshenger door', () => {
+  it('declares spoken+text chat, no trickle ICE, audio yes on the Meshenger door', () => {
     const { card } = boundCard();
-    expect(card.abilities.chat).toBe(false);
+    expect(card.abilities.chat).toBe(true);
     expect(card.abilities.trickleIce).toBe(false);
     expect(card.abilities.audio).toBe(true);
+    expect(card.abilities.videoSend).toBe(false);
+  });
+
+  it('carries signed SID/CARD reference fields inside the binding', () => {
+    const edSeed = new Uint8Array(32).fill(3);
+    const nostrPk = getPublicKey(generateSecretKey());
+    const card = buildBoundCardGenesis({
+      ed25519SecretKey: edSeed,
+      nostrPublicKey: nostrPk,
+      abilities: MESHENGER_CAPABILITIES,
+      relays: ['wss://relay.primal.net'],
+      expiry: Math.floor(Date.now() / 1000) + 600,
+      identityRef: { sidId: 'sid_test-agent', cardId: 'dna_test0001', actingHash: 'a1'.repeat(32) },
+    });
+    expect(card.bindings[0].sid_id).toBe('sid_test-agent');
+    expect(card.bindings[0].card_id).toBe('dna_test0001');
+    expect(card.bindings[0].acting_hash).toBe('a1'.repeat(32));
+    expect(verifyCardGenesis(card, { senderPk: nostrPk, protocol: 'meshenger-compat' }).ok).toBe(true);
+    // The reference is inside the body, so it changes the fingerprint.
+    const plain = buildBoundCardGenesis({
+      ed25519SecretKey: edSeed,
+      nostrPublicKey: nostrPk,
+      abilities: MESHENGER_CAPABILITIES,
+      expiry: Math.floor(Date.now() / 1000) + 600,
+    });
+    expect(plain.fingerprint).not.toBe(card.fingerprint);
+  });
+
+  it('matches the Mesh-Voice fixed vector fingerprint byte for byte', () => {
+    // Inputs from mesh-voice test_card_genesis.py / PORT-AUDIT §4:
+    // Ed25519 seed bytes(range(32)), nostr key 0e*32, relays primal+nos,
+    // issued 1785900000, expiry 1786000000, SID/CARD reference.
+    const seed = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) seed[i] = i;
+    const card = buildBoundCardGenesis({
+      ed25519SecretKey: seed,
+      nostrPublicKey: '0e'.repeat(32),
+      abilities: MESHENGER_CAPABILITIES,
+      relays: ['wss://relay.primal.net', 'wss://nos.lol'],
+      issuedAt: 1785900000,
+      expiry: 1786000000,
+      identityRef: {
+        sidId: 'sid_mesh-voice-bot',
+        cardId: 'dna_meshvoice0001',
+        actingHash: '1f'.repeat(32),
+      },
+    });
+    expect(card.fingerprint).toBe(
+      'c0620e353493593bba7150d3431aa41d97383fc3b8dc04fc4cd719b55d69bf77',
+    );
+    expect(verifyCardGenesis(card, {
+      senderPk: '0e'.repeat(32),
+      protocol: 'meshenger-compat',
+      nowSec: 1785950000,
+    }).ok).toBe(true);
   });
 });

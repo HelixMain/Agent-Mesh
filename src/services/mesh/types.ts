@@ -47,12 +47,17 @@ export const NATIVE_CAPABILITIES: MeshCapabilities = {
   storeAndForward: false,
 };
 
-/** Mesh-Voice answers with candidates in the SDP and drains inbound video. */
+/**
+ * Mesh-Voice answers with candidates in the SDP and drains inbound video
+ * (no avatar camera). Chat is true: since mesh-voice c53146c Layer-2 chat
+ * is answered spoken + textual. The door sends and accepts 1-layer
+ * kind:1059; 3-layer NIP-17 remains accepted inbound for older peers.
+ */
 export const MESHENGER_CAPABILITIES: MeshCapabilities = {
   audio: true,
   videoSend: false,
   videoReceive: true,
-  chat: false,
+  chat: true,
   trickleIce: false,
   storeAndForward: false,
 };
@@ -138,7 +143,7 @@ export interface MeshAdapter {
   /** Verify the peer's Card Genesis before any media is created. */
   authenticate(peer: MeshPeer | null, proof: { senderPk: string; card?: MeshCardGenesis }): MeshAuthResult;
   offer(peer: MeshPeer, callId: string, sdp: string, proof?: { card?: MeshCardGenesis }): boolean;
-  answer(peer: MeshPeer, callId: string, sdp: string): boolean;
+  answer(peer: MeshPeer, callId: string, sdp: string, proof?: { card?: MeshCardGenesis }): boolean;
   sendChat(peer: MeshPeer, callId: string, text: string): boolean;
   sendCandidate(peer: MeshPeer, callId: string, candidate: RTCIceCandidateInit): boolean;
   hangup(peer: MeshPeer, callId: string, reason?: string): void;
@@ -160,8 +165,12 @@ export interface CardBinding {
   curve: MeshCurve;
   protocol: MeshProtocol;
   public_key: string;
-  /** Issuer signature over the canonical binding statement. */
+  /** Issuer signature over the canonical binding statement bytes. */
   proof: string;
+  /** Optional signed SID/CARD reference (Mesh-Voice character identity). */
+  sid_id?: string;
+  card_id?: string;
+  acting_hash?: string;
 }
 
 export interface MeshCardGenesis {
