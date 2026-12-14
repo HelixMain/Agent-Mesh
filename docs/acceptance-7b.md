@@ -41,11 +41,26 @@ From `SUMMARY_JSON` (run 2026-12-14, mesh-voice pid on 127.0.0.1:10001,
 | addedPkMatches | true |
 | callStatus | Connected |
 | durationPre / durationPost | 00:01 / 00:07 |
-| videoFramesSent | 26 to 66 after in-call escalation |
+| videoFramesSent | 36 to 76 after in-call escalation |
+| video decision | audio-only on the first offer (no card in hand), video escalation allowed once the answer pinned a card declaring `videoReceive` |
 | preChatSentInUi / postChatSentInUi | true / true |
 | contextKept | true (same identity before and after escalation) |
 | hangupClean | true |
 | warns / errors | `[]` / `[]` |
+
+Video negotiation (closed after `ae7153d`, addendum below): the legacy
+path now decides video from the verified Card Genesis at one point before
+any media (`src/services/legacyVideo.ts`). The Mesh-Voice card declares
+`videoReceive: true`, so a caller with that card pinned offers video; a
+silent, absent, tampered or changed card means audio only, and a remote
+video m-line the card does not declare is answered `inactive`, never
+`recvonly`. In this run the first offer went out audio-only because no
+peer card was known yet, the answer pinned the card, and the in-call
+camera toggle then escalated to video (frames 36 to 76). Outcome codes:
+`video_offered`, `video_not_declared`, `video_card_absent`,
+`video_card_unreadable`, `video_card_invalid`, `video_card_mismatch`,
+`video_refused_undeclared`; counted in
+`callManager.getSecurityCounters()`.
 
 Caveats kept honest: Chrome fake camera and microphone, the callee is the
 aiortc endpoint rather than a person, chat receipt is read over the data

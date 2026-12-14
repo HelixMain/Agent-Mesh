@@ -117,10 +117,13 @@ Remaining notes, stated not hidden:
 
 1. A contact whose card would be accepted can still call; the allowlist is
    the contact list itself, which the user controls.
-2. The legacy path does not negotiate video capability from the card; a
-   Mesh-Voice peer that declares `videoSend: false` may still receive our
-   video if the user enables the camera. The adapter/room path does
-   negotiate this. Tracked as a follow-up.
+2. Legacy video now negotiates from the verified card
+   (`src/services/legacyVideo.ts`): video is offered only when the card
+   declares `videoReceive`, a remote video m-line is accepted only when
+   it declares `videoSend` (otherwise answered `inactive`, never
+   `recvonly`), and an absent, silent, tampered or changed card means
+   audio only with a named, counted outcome. A Mesh-Voice peer that
+   declares `videoSend: false` no longer receives our video.
 3. Pinning is now automatic, not optional: the first card that proves a
    peer on a completed answer is pinned per peer identity (fingerprint
    plus SID/CARD acting hash when the card carries one), a later card

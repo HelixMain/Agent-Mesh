@@ -98,8 +98,28 @@ answer, changed acting hash named, changed fingerprint named, unreachable
 allowed and counted, explicit re-pin), `tests/mesh-admission-pin.test.ts`
 (same on the room plus no media on refusal).
 
+## Video capability from the card (legacy path)
+
+`src/services/legacyVideo.ts` is the single decision, read before any
+media factory. It uses the verified card from the signal, or the pinned
+capabilities from the last verified card for an outbound call where no
+card is in hand:
+
+| Input | Outcome |
+| --- | --- |
+| card declares `videoReceive` | we offer/send video (`video_offered`) |
+| card declares `videoSend` | we accept the peer's video |
+| card silent about video | audio only (`video_not_declared`), or the remote m-line is answered `inactive` (`video_refused_undeclared`) |
+| no card and no pin | audio only (`video_card_absent`) |
+| pin store unreadable | audio only (`video_card_unreadable`) |
+| tampered card | refused (`video_card_invalid`) |
+| card changed since the pin | refused (`video_card_mismatch`) |
+
+A remote video m-line is never answered `recvonly`, so no black
+placeholder frames are sent. Every outcome is counted in
+`callManager.getSecurityCounters().videoOffered/videoDowngraded/videoRefused`
+with `lastVideoOutcome` naming the stage, code and reason.
+
 ## Not covered here
 
 - Physical LAN and cross-NAT proofs stay blocked on hardware.
-- The legacy path still does not negotiate video capability from the
-  card (unchanged, documented in `docs/security-sweep.md`).
