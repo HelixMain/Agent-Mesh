@@ -2,6 +2,7 @@ import { Contact, CallEvent, AppSettings } from '../types';
 import { generateIdentityKeyPairSync, derivePublicKey } from './crypto';
 import { DEFAULT_RELAY, FALLBACK_RELAYS } from './nostr';
 import { LocalStorageCardPinStore, type CardPin, type PinRead } from './mesh/pins';
+import { DEFAULT_SIGNALLING_LIMITS, resolveSignallingLimits } from './mesh/signallingLimits';
 
 const CONTACTS_STORAGE_KEY = 'meshenger_contacts_v1';
 const EVENTS_STORAGE_KEY = 'meshenger_events_v1';
@@ -70,6 +71,7 @@ function makeDefaultSettings(): AppSettings {
     ringtoneVolume: 0.8,
     vibrate: true,
     discoverable: false,
+    signallingLimits: { ...DEFAULT_SIGNALLING_LIMITS },
   };
 }
 
@@ -125,6 +127,7 @@ class StorageService {
       if (stored.turnCredsUrl === undefined) stored.turnCredsUrl = '';
       // Privacy-respecting default: discovery is OFF unless the user previously opted in.
       if (stored.discoverable === undefined) stored.discoverable = false;
+      stored.signallingLimits = resolveSignallingLimits(stored.signallingLimits);
       if (legacyKey) {
         // Migrate: move the legacy localStorage key into session
         // custody and rewrite localStorage settings without it.

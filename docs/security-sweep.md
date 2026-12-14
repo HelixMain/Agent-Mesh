@@ -130,3 +130,44 @@ Remaining notes, stated not hidden:
    that changed is refused with a field-specific `pin_mismatch` reason,
    and re-pinning is explicit (`storage.repinContactCard`). A pin store
    fault allows the call but is counted. See `docs/peer-trust.md`.
+
+## Signalling rate limiting and abuse detection (MASTER §13)
+
+Both inbound doors (legacy `CallManager._onIncomingSignal` and
+`MeshRoom.handleSignal`) consult one limiter
+(`src/services/mesh/signallingLimits.ts`) before admission,
+credential checks, ringing, session creation or media. Buckets are
+keyed by the verified sender public key, falling back to a
+per-connection key when no sender identity exists. Refusals are named
+and counted: `rate_limited` and `abuse_detected` on
+`getSecurityCounters()` (legacy, with `lastRateOutcome`) and in the
+room counters plus a `refused` event (which also increments the room
+`refused` count). Malformed shapes are counted per sender
+(`malformedSignals`); crossing the malformed limit marks that sender
+abusive for one window, after which offers are refused as
+`abuse_detected` too. State is bounded: timestamp lists are pruned on
+every use and tracked keys are capped (oldest evicted first), proved
+by test.
+
+Defaults (config-driven via `AppSettings.signallingLimits`, backfilled
+by storage; the room takes the same shape as a constructor option):
+
+| Limit | Default |
+|---|---|
+| offers per window and sender (`maxOffersPerWindow`) | 6 |
+| all valid signals per window and sender (`maxSignalsPerWindow`) | 120 |
+| malformed signals before abuse (`maxMalformedPerWindow`) | 10 (the 11th trips) |
+| window (`windowMs`) | 60,000 ms |
+| tracked keys cap (`maxTrackedKeys`) | 512 |
+
+Honest limits: per-instance only (one tab/process; not shared across
+tabs, peers or relays, so a peer reachable on two relays spends two
+offer slots), no UI editor for the values yet (settings object only),
+and no network-level DDoS or relay-side flood defence: hostile socket
+traffic still lands before this code runs. In-session frames are
+bounded by the signals-per-window limit; a rate-limited non-offer
+signal is dropped without ending the live session.
+
+Tests: `tests/signalling-limits.test.ts` (8 tests: allowed control,
+offer flood, other-peer isolation, malformed abuse, window expiry,
+bounded tracked keys, config resolution, on both doors).

@@ -1,3 +1,5 @@
+import type { SignallingLimits } from './services/mesh/signallingLimits';
+
 export type ContactState = 
   | 'online' 
   | 'offline' 
@@ -53,6 +55,8 @@ export interface AppSettings {
   ringtoneVolume: number;
   vibrate: boolean;
   discoverable: boolean; // opt-in: broadcast presence on the "nearby announce" Nostr topic for local-network discovery
+  /** Inbound signalling rate limits (MASTER §13); backfilled with defaults when absent. */
+  signallingLimits?: SignallingLimits;
 }
 
 /** A peer discovered via the local-network "nearby announce" topic, not yet added as a contact. */

@@ -6,6 +6,7 @@ import { buildSelfCard, verifyLegacyCredential } from './legacyCard';
 import { admitPeer, admissionReason } from './mesh/admission';
 import type { CardPin } from './mesh/pins';
 import { decideLegacyVideo, sdpHasVideo, type LegacyVideoDecision } from './legacyVideo';
+import { SignallingRateLimiter, type RateLimitDecision } from './mesh/signallingLimits';
 import type { MeshCardGenesis } from './mesh/types';
 
 export type CallStateListener = (state: ActiveCallState, contact: Contact | null) => void;
@@ -30,6 +31,10 @@ export interface SecurityCounters {
   videoDowngraded: number;
   videoRefused: number;
   lastVideoOutcome: { stage: string; code: string; reason: string } | null;
+  rateLimited: number;
+  abuseDetected: number;
+  malformedSignals: number;
+  lastRateOutcome: { stage: string; code: string; reason: string } | null;
 }
 
 function randomHex(n = 16): string {
@@ -77,7 +82,12 @@ class CallManager {
     videoDowngraded: 0,
     videoRefused: 0,
     lastVideoOutcome: null,
+    rateLimited: 0,
+    abuseDetected: 0,
+    malformedSignals: 0,
+    lastRateOutcome: null,
   };
+  private readonly signallingLimiter = new SignallingRateLimiter();
   /** The peer card verified for the live call, if any. */
   private currentPeerCard: MeshCardGenesis | null = null;
   /** The remote offer carries video we must answer inactive. */
@@ -395,7 +405,38 @@ class CallManager {
 
   // ── incoming Nostr signals ─────────────────────────────────────────────
 
+  private _noteRate(decision: RateLimitDecision, stage: string): void {
+    this.securityCounters.rateLimited ??= 0;
+    this.securityCounters.abuseDetected ??= 0;
+    this.securityCounters.lastRateOutcome = { stage, code: decision.code ?? 'allowed', reason: decision.reason };
+    if (decision.code === 'rate_limited') this.securityCounters.rateLimited++;
+    if (decision.code === 'abuse_detected') this.securityCounters.abuseDetected++;
+    console.warn('[CallManager] signalling refused:', decision.code, decision.reason);
+  }
+
   private _onIncomingSignal(signal: SignalPayload, senderPk: string): void {
+    // Rate limiting and abuse detection first (§13): before contacts,
+    // credentials, ringing, sessions or media. Malformed shapes are
+    // counted per sender; repeat offenders are refused by name.
+    this.securityCounters.malformedSignals ??= 0;
+    this.signallingLimiter.configure(storage.getSettings().signallingLimits);
+    const raw = signal as unknown as Record<string, unknown> | null;
+    const shaped = !!raw && typeof raw === 'object'
+      && ['offer', 'answer', 'ice', 'hangup', 'chat'].includes(String(raw.type ?? ''))
+      && (String(raw.type) !== 'offer' || (typeof raw.call_id === 'string' && raw.call_id.length > 0));
+    if (!shaped) {
+      this.securityCounters.malformedSignals++;
+      const decision = this.signallingLimiter.recordMalformed(senderPk);
+      if (!decision.ok) this._noteRate(decision, 'malformed-signal');
+      return;
+    }
+    {
+      const decision = this.signallingLimiter.admitSignal(senderPk, signal.type === 'offer' ? 'offer' : 'other');
+      if (!decision.ok) {
+        this._noteRate(decision, 'incoming-signal');
+        return;
+      }
+    }
     if (signal.type === 'offer') {
       // Authorization, fail closed, before any ringing or media:
       //  1. only a known contact may ring (an unknown verified signer

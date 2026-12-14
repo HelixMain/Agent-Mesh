@@ -26,6 +26,7 @@ import type {
 import { intersectCapabilities, supportsLiveAudio } from './types';
 import { verifyCardGenesis } from './card';
 import { admitPeer, admissionReason, type PeerAdmission } from './admission';
+import { SignallingRateLimiter, type SignallingLimits } from './signallingLimits';
 import {
   checkPin,
   pinFromCard,
@@ -98,6 +99,8 @@ export interface MeshRoomOptions {
   admitPeer?: (peerPk: string) => PeerAdmission;
   /** Persistent card pins; a mismatch is refused, absence is pinned on answer. */
   pinStore?: CardPinStore;
+  /** Inbound signalling rate limits (§13); defaults from signallingLimits.ts. */
+  signallingLimits?: Partial<SignallingLimits>;
 }
 
 interface Session {
@@ -141,6 +144,7 @@ export class MeshRoom {
   private readonly maxSessions: number;
   private admit: (peerPk: string) => PeerAdmission;
   private pinStore?: CardPinStore;
+  private readonly signallingLimiter: SignallingRateLimiter;
 
   private readonly sessionsByCall = new Map<string, Session>();
   private readonly sessionByPeer = new Map<string, Session>();
@@ -157,6 +161,9 @@ export class MeshRoom {
     admissionRefused: 0,
     pinMismatch: 0,
     pinUnreachable: 0,
+    rateLimited: 0,
+    abuseDetected: 0,
+    malformedSignals: 0,
   };
 
   constructor(opts: MeshRoomOptions) {
@@ -169,6 +176,11 @@ export class MeshRoom {
     this.maxSessions = opts.maxSessions ?? 8;
     this.admit = opts.admitPeer ?? (() => 'allowed');
     this.pinStore = opts.pinStore;
+    this.signallingLimiter = new SignallingRateLimiter(opts.signallingLimits, opts.now);
+  }
+
+  signallingLimitsInfo(): { limits: SignallingLimits; trackedKeys: number } {
+    return { limits: this.signallingLimiter.getLimits(), trackedKeys: this.signallingLimiter.trackedKeyCount() };
   }
 
   /** Swap the admission policy (e.g. after the contact list changed). */
@@ -404,7 +416,29 @@ export class MeshRoom {
   // ── inbound ─────────────────────────────────────────────────────────
 
   private async handleSignal(senderPk: string, raw: unknown): Promise<void> {
-    if (!isSignalPayload(raw)) return;
+    // Rate limiting and abuse detection before admission, credentials,
+    // sessions or media (§13). Malformed shapes are counted per sender;
+    // a flood trips a named, counted refusal and leaves other peers alone.
+    if (!isSignalPayload(raw)) {
+      this.counters.malformedSignals++;
+      const decision = this.signallingLimiter.recordMalformed(senderPk);
+      if (!decision.ok) {
+        if (decision.code === 'abuse_detected') this.counters.abuseDetected++;
+        else this.counters.rateLimited++;
+        const callId = (raw as { call_id?: unknown } | null)?.call_id;
+        this.refuse(senderPk, typeof callId === 'string' ? callId : undefined, decision.reason);
+      }
+      return;
+    }
+    {
+      const decision = this.signallingLimiter.admitSignal(senderPk, raw.type === 'offer' ? 'offer' : 'other');
+      if (!decision.ok) {
+        if (decision.code === 'abuse_detected') this.counters.abuseDetected++;
+        else this.counters.rateLimited++;
+        this.refuse(senderPk, raw.call_id, decision.reason);
+        return;
+      }
+    }
     const signal = raw;
     const sender = senderPk.toLowerCase();
     const existing = this.sessionsByCall.get(signal.call_id);
