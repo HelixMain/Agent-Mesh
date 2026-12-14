@@ -47,6 +47,27 @@ candidates in SDP (no trickle-out); mesh-voice drains inbound video
 (no avatar track on this door) and logs chat rather than
 speech-routing it. Mesh-voice was not edited for this proof.
 
+## Re-runnable interop smoke (env-configured)
+
+`scripts/layer2-interop-smoke.mjs` (`npm run smoke:layer2`) drives
+the shipped UI against any external mesh-voice-style endpoint
+supplied by env, with no code edits:
+
+```
+npm run build
+MESH_AGENT_PUBKEY=<64-hex Layer-2 pubkey> npm run smoke:layer2
+# optional: MESH_RELAY_URLS=... (default primal+nos.lol, the shipped
+# defaults, unchanged), MESH_SMOKE_DIRECT=1 (seed the contact
+# directly instead of discovering), CHROME_BIN=...
+```
+
+With no endpoint configured it prints an honest `SKIP ...` and
+exits 0. Verified live in discovery mode against the running
+mesh-voice service: discovered, Add matched the configured pubkey,
+audio connected, video escalation showed outbound framesSent
+rising (42 to 82), hangup clean, no page errors. Fake Chrome
+camera/mic only — never a physical-device claim.
+
 ## Remaining blocker (physical)
 
 Real-device LAN proof with a physical Meshenger phone is
